@@ -1,0 +1,47 @@
+# Team environment for the hackathon. Windows, Python 3.11 (3.12 also works). LLM: Groq only.
+# Install order on the GPU laptop: CUDA build of torch FIRST, then this file.
+
+# --- API and app ---
+fastapi==0.165.2
+uvicorn==0.55.0
+python-multipart==0.0.34        # file uploads in FastAPI
+pydantic==2.14.4
+pydantic-settings==2.16.4       # config from .env
+python-dotenv==1.2.4
+httpx==0.29.0
+tenacity==9.2.1                 # retries with backoff
+diskcache==5.6.3                # cache LLM responses during development
+
+# --- UI and dashboard ---
+streamlit==1.68.0
+plotly==7.2.0
+pandas==3.1.2
+numpy==2.4.6
+
+# --- LLM access ---
+groq==1.7.0                     # official Groq SDK (reads GROQ_API_KEY from .env)
+instructor==1.18.0              # Pydantic structured outputs with retries
+
+# --- Embeddings, reranking, retrieval ---
+torch==2.15.0                   # CPU build from PyPI; GPU laptop installs the CUDA build first
+transformers==5.24.1
+sentence-transformers==6.3.0    # embeddings + CrossEncoder reranker
+fastembed==0.9.1                # fast ONNX embeddings on CPU laptops
+chromadb==1.5.9
+rank-bm25==0.2.2
+
+# --- Documents ---
+pymupdf==2.2                    # PDF text with page numbers
+python-docx==1.2.0
+openpyxl==3.1.5                 # read .xlsx files with pandas
+rapidocr==3.10.0                # OCR for scanned pages (PaddleOCR models on ONNX Runtime, no Paddle needed)
+
+# --- Structured data and tools ---
+sqlalchemy==2.1.10
+sqlglot==30.38.0                # parse and guard SQL (SELECT-only, table allowlist)
+psycopg[binary]==3.3.9          # Postgres, if the problem uses it
+rapidfuzz==3.14.7               # fuzzy matching of names, IDs, order numbers
+
+# --- Quality ---
+pytest==9.2.0
+ruff==0.17.6

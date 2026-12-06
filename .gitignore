@@ -1,0 +1,35 @@
+# Secrets: never commit. Copy .env.example to .env and put your own keys there.
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+.venv/
+venv/
+hcl/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Data: keep the folder, not the files (share data through the team drive or the database)
+data/*
+!data/.gitkeep
+
+# Local caches and indexes
+.cache/
+cache/
+chroma/
+*.sqlite3
+*.db
+hf_cache/
+*.log
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
