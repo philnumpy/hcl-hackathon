@@ -1,103 +1,69 @@
-"""Download every local model once and time it on this laptop.
+"""Run once tonight on every laptop that will run the app, with internet,
+after installing requirements.txt:
 
     python download_models.py
 
-Reads DEVICE, EMBED_MODEL and RERANK_MODEL from .env. Run it again if a download fails: it resumes.
-Ends with "All models cached." when everything worked.
+It downloads every model into a permanent local cache (about 1.2 GB in total),
+so tomorrow works offline, and it times each step on this laptop.
 """
 import os
-import sys
 import time
-import warnings
-from contextlib import contextmanager
+from pathlib import Path
 
-from dotenv import load_dotenv
+# FastEmbed would otherwise cache in the Windows temp folder, which Windows can clean up.
+FASTEMBED_CACHE = str(Path.home() / ".cache" / "fastembed")
+os.environ.setdefault("FASTEMBED_CACHE_PATH", FASTEMBED_CACHE)
 
-load_dotenv()
-warnings.filterwarnings("ignore", message=".*symlink.*")  # harmless on Windows: the cache just uses more disk
+import torch  # noqa: E402
+from fastembed import TextEmbedding  # noqa: E402
+from rapidocr import RapidOCR  # noqa: E402
+from sentence_transformers import CrossEncoder, SentenceTransformer  # noqa: E402
 
-EMBED_MODEL = os.getenv("EMBED_MODEL", "BAAI/bge-small-en-v1.5")
-RERANK_MODEL = os.getenv("RERANK_MODEL", "BAAI/bge-reranker-base")
-RERANK_SLOW_S = 1.5  # above this, rerank only the top 10 on this laptop
+EMBED_MODEL = "nomic-ai/nomic-embed-text-v1.5"             # team-wide embedding model
+RERANK_MODEL = "Alibaba-NLP/gte-reranker-modernbert-base"  # cross-encoder reranker
+FAST_CPU_MODEL = "nomic-ai/nomic-embed-text-v1.5-Q"        # quantized Nomic for slow CPUs
 
-PASSAGES = [f"Order {1000 + i} was delayed because the courier missed the pickup window on day {i % 7 + 1}."
-            for i in range(100)]
-QUERY = "Why was my order delayed?"
-failures: list[str] = []
+# Nomic REQUIRES these prefixes. Without them, retrieval quality quietly drops.
+DOC_PREFIX = "search_document: "
+QUERY_PREFIX = "search_query: "
 
 
-@contextmanager
-def step(name: str):
-    t0 = time.perf_counter()
+def timed(label, fn):
+    start = time.perf_counter()
+    result = fn()
+    print(f"{label:<36} {time.perf_counter() - start:6.2f} s")
+    return result
+
+
+def load_embedder(device):
     try:
-        yield
-        print(f"  ok    {name:<38} {time.perf_counter() - t0:6.2f} s")
-    except Exception as e:  # keep going so one failure doesn't hide the others
-        failures.append(name)
-        print(f"  FAIL  {name:<38} {type(e).__name__}: {e}")
+        return SentenceTransformer(EMBED_MODEL, device=device)
+    except Exception:
+        # Older library versions need Nomic's own model code.
+        return SentenceTransformer(EMBED_MODEL, device=device, trust_remote_code=True)
 
 
-def pick_device() -> str:
-    import torch
-    want = os.getenv("DEVICE", "cpu").lower()
-    if want == "cuda":
-        if torch.cuda.is_available():
-            print(f"device: cuda ({torch.cuda.get_device_name(0)})")
-            return "cuda"
-        print("device: cpu  (DEVICE=cuda in .env, but torch cannot see a GPU: see SETUP_STEPS.md, part B)")
-        return "cpu"
-    print(f"device: cpu  (torch {torch.__version__}, {os.cpu_count()} CPU threads)")
-    return "cpu"
+device = "cuda" if torch.cuda.is_available() else "cpu"
+print(f"torch {torch.__version__} | device: {device}"
+      + (f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""))
 
+chunks = ["Employees may carry forward up to 10 days of unused annual leave."] * 200
+query = "How many leave days can I carry over?"
+docs = [DOC_PREFIX + c for c in chunks]
 
-def main():
-    print(f"python {sys.version.split()[0]}")
-    device = pick_device()
-    print(f"embedding model: {EMBED_MODEL}\nreranker model:  {RERANK_MODEL}\n")
+embedder = timed("load Nomic embed v1.5", lambda: load_embedder(device))
+timed("embed 200 chunks", lambda: embedder.encode(docs, batch_size=32, normalize_embeddings=True))
+timed("embed 1 query", lambda: embedder.encode([QUERY_PREFIX + query], normalize_embeddings=True))
 
-    # 1. Embeddings with sentence-transformers (CPU or GPU)
-    from sentence_transformers import CrossEncoder, SentenceTransformer
-    with step("download/load embedder"):
-        embedder = SentenceTransformer(EMBED_MODEL, device=device)
-    if "embedder" in locals():
-        with step("embed 100 passages"):
-            vecs = embedder.encode(PASSAGES, batch_size=32, normalize_embeddings=True)
-            assert len(vecs) == 100
+reranker = timed("load reranker", lambda: CrossEncoder(RERANK_MODEL, device=device))
+# The reranker takes plain text: no Nomic prefixes here.
+timed("rerank 20 candidates", lambda: reranker.predict([(query, c) for c in chunks[:20]]))
 
-    # 2. The same embedder through fastembed (ONNX, fast on CPU laptops)
-    with step("download/load fastembed embedder"):
-        from fastembed import TextEmbedding
-        fe = TextEmbedding(EMBED_MODEL)
-    if "fe" in locals():
-        with step("fastembed 100 passages"):
-            assert len(list(fe.embed(PASSAGES))) == 100
+fast = timed("load quantized Nomic (FastEmbed)", lambda: TextEmbedding(FAST_CPU_MODEL, cache_dir=FASTEMBED_CACHE))
+timed("embed 200 chunks (quantized)", lambda: list(fast.embed(docs)))
 
-    # 3. Cross-encoder reranker
-    with step("download/load reranker"):
-        reranker = CrossEncoder(RERANK_MODEL, device=device)
-    if "reranker" in locals():
-        reranker.predict([(QUERY, PASSAGES[0])])  # warm-up, not timed
-        t0 = time.perf_counter()
-        with step("rerank 20 candidates"):
-            reranker.predict([(QUERY, p) for p in PASSAGES[:20]])
-        if time.perf_counter() - t0 > RERANK_SLOW_S:
-            print(f"        -> over {RERANK_SLOW_S} s: on this laptop rerank only the top 10 candidates")
+timed("load RapidOCR", RapidOCR)
 
-    # 4. OCR models (RapidOCR downloads them on first use)
-    with step("download/load OCR + read one image"):
-        import numpy as np
-        from PIL import Image, ImageDraw
-        from rapidocr import RapidOCR
-        img = Image.new("RGB", (480, 80), "white")
-        ImageDraw.Draw(img).text((10, 25), "Invoice 4821 total 1500", fill="black")
-        RapidOCR()(np.array(img))
-
-    print()
-    if failures:
-        print(f"{len(failures)} step(s) failed: {', '.join(failures)}. Fix the error above and run this again.")
-        sys.exit(1)
-    print("All models cached.")
-
-
-if __name__ == "__main__":
-    main()
+print("\nAll models cached. Tomorrow, set HF_HUB_OFFLINE=1 so nothing waits on venue Wi-Fi.")
+print("If 'rerank 20 candidates' is over ~1.5 s here, rerank only the top 10 on this laptop.")
+print("If 'embed 200 chunks' is much slower than the quantized line, use the quantized model on this laptop.")
