@@ -33,3 +33,6 @@ hf_cache/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Personal Claude Code notes for one laptop
+CLAUDE.local.md
