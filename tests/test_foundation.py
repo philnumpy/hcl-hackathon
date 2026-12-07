@@ -10,15 +10,23 @@ import pytest
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import ValidationError
 
+from backend.config import Settings
 from backend.database import Registry
 from backend.ingestion.chunking import split_document
 from backend.ingestion.documents import read_snapshot
 from backend.rag.comparison import compare_sections
 from backend.rag.generation import EvidenceSelection, _citations
 from backend.rag.versions import classify, resolve
-from backend.config import Settings
 from backend.retrieval.hybrid import HybridRetriever, fuse
-from backend.schemas import Category, ClauseComparison, PolicyVersion, QueryIntent, QueryRequest, Role, User
+from backend.schemas import (
+    Category,
+    ClauseComparison,
+    PolicyVersion,
+    QueryIntent,
+    QueryRequest,
+    Role,
+    User,
+)
 
 
 @pytest.fixture
@@ -336,8 +344,10 @@ def test_two_version_questions_route_to_comparison(snapshot):
 
     early, late = snapshot("2018-05-25").metadata, snapshot("2022-01-01").metadata
     for question in (
-        "What change was made to section 4 of the Data Protection Act 2018 Part 2 between its 2018-05-25 "
-        "version and its 2022-01-01 version?",
+        (
+            "What change was made to section 4 of the Data Protection Act 2018 Part 2 between its 2018-05-25 "
+            "version and its 2022-01-01 version?"
+        ),
         "What were the rules in the Data Protection Act 2018 Part 2 on 1 January 2022 and on 25 May 2018?",
     ):
         request = QueryRequest(question=question)
