@@ -35,12 +35,18 @@ _IGNORED = set("*#`[]") | {" ", "\t", "\n", "\r", " "}
 _EQUIVALENT = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'", "–": "-", "—": "-"})
 # Editorial footnote links inside legislation text, e.g. [F1](#commentary-c219 "View the commentary
 # text for this item"). Models quote the sentence without them.
-_FOOTNOTE_LINK = re.compile(r"\[[A-Z]?\d+\]\(#[^)]*\)")
+_FOOTNOTE_LINK = re.compile(r'\[[A-Z]?\d+\]\(#[^)\s]*(?:\s+"[^"]*")?\)')
+# The target of an ordinary Markdown link, e.g. the (/id/ukpga/... "Go to ...") in
+# [Sch. 15 para. 11(2C)](/id/ukpga/2003/14/schedule/15 "Go to Sch. 15"). Models quote the link text only.
+_LINK_TARGET = re.compile(r'(?<=\])\((?:/|https?://|#)[^)\s]*(?:\s+"[^"]*")?\)')  # title may hold "(2C)"
 
 
 def _normalized(text: str) -> tuple[str, list[int]]:
     """Text without ignored characters, lower-cased, with each kept character's original index."""
-    skipped = {index for match in _FOOTNOTE_LINK.finditer(text) for index in range(*match.span())}
+    skipped = {
+        index for pattern in (_FOOTNOTE_LINK, _LINK_TARGET)
+        for match in pattern.finditer(text) for index in range(*match.span())
+    }
     chars: list[str] = []
     positions: list[int] = []
     for index, char in enumerate(text):
@@ -87,19 +93,26 @@ def _citations(selection: EvidenceSelection, evidence: list[RetrievedChunk]) -> 
         if selection.excerpts:
             raise ValueError("Abstention must have no excerpts")
         return result
+    problems: list[str] = []
     for excerpt in selection.excerpts:
         chunk = authorized.get(excerpt.chunk_id)
         if chunk is None:
-            raise ValueError(f"Chunk ID {excerpt.chunk_id!r} is not one of the provided passages")
+            problems.append(f"Chunk ID {excerpt.chunk_id!r} is not one of the provided passages")
+            continue
         quote = _locate(excerpt.quote, chunk.text)
         if quote is None:
-            raise ValueError(f"The quote {excerpt.quote[:80]!r} does not appear in chunk {excerpt.chunk_id!r}")
+            problems.append(f"The quote {excerpt.quote[:80]!r} does not appear in chunk {excerpt.chunk_id!r}")
+            continue
         key = (excerpt.chunk_id, quote)
         if key not in seen:
             result.append(chunk.citation.model_copy(update={"quote": quote}))
             seen.add(key)
     if not result:
-        raise ValueError("The answer has no validated citations")
+        # Nothing verified: reject with the first reason, so the model can correct it.
+        raise ValueError(problems[0] if problems else "The answer has no validated citations")
+    if problems:
+        # Keep the verified excerpts; only they are shown. Unverified ones are dropped.
+        logger.warning("Dropped %d unverified excerpt(s): %s", len(problems), problems[0])
     if selection.status == "conflict" and len({citation.document_id for citation in result}) < 2:
         raise ValueError("A conflict requires evidence from both documents")
     return result

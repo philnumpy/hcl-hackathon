@@ -108,6 +108,19 @@ def test_citation_rejects_quotes_and_ids_outside_evidence(snapshot):
     assert _citations(exact, [chunk])[0].quote == "Data Protection Act 2018"
     with pytest.raises(ValueError):
         _citations(exact, [])
+    # One invented excerpt next to a verified one: keep only the verified one
+    mixed = EvidenceSelection(status="answered", excerpts=[
+        {"chunk_id": chunk.citation.chunk_id, "quote": "Data Protection Act 2018"},
+        {"chunk_id": chunk.citation.chunk_id, "quote": "an invented sentence that is not there"},
+        {"chunk_id": "unknown-chunk", "quote": "Data Protection Act 2018"},
+    ])
+    assert [citation.quote for citation in _citations(mixed, [chunk])] == ["Data Protection Act 2018"]
+    # Nothing verified: still rejected
+    invented = EvidenceSelection(status="answered", excerpts=[
+        {"chunk_id": chunk.citation.chunk_id, "quote": "an invented sentence that is not there"},
+    ])
+    with pytest.raises(ValueError):
+        _citations(invented, [chunk])
 
 
 def test_comparison_returns_verified_changed_lines(snapshot):
@@ -275,9 +288,22 @@ def test_quote_matching_ignores_spacing_and_markdown_but_stays_verbatim():
     linked = '(a)has the meaning given by [[F1](#commentary-c21907921 "View the commentary text")section 1(1)];'
     found = _locate("(a) has the meaning given by section 1(1);", linked)
     assert found == linked and found in linked
+    # Ordinary Markdown link targets are skipped; the link text must still match
+    cited = 'Words in [Sch. 15 para. 11(2C)](/id/ukpga/2003/14/schedule/15 "Go to Sch. 15 para. 11(2C)") inserted'
+    found = _locate("Words in Sch. 15 para. 11(2C) inserted", cited)
+    assert found == cited and found in cited
+    assert _locate("Words in Sch. 15 para. 11(2D) inserted", cited) is None
     # Invented or altered wording is still rejected
     assert _locate("(b) the directors", source) is None
     assert _locate("short", source) is None
+    # A changed date, number or negation is never accepted as the same quote
+    rule = "notice must be given within 92 days after 6 April 2014 and must not be withdrawn"
+    assert _locate("notice must be given within 92 days after 6 April 2014", rule) is not None
+    assert _locate("notice must be given within 93 days after 6 April 2014", rule) is None
+    assert _locate("notice must be given within 92 days after 6 April 2015", rule) is None
+    assert _locate("notice must be given within 92 days after 6 May 2014", rule) is None
+    assert _locate("and must be withdrawn", rule) is None
+    assert _locate("notice need not be given within 92 days", rule) is None
 
 
 def test_retry_after_reads_daily_limit_message():
