@@ -19,7 +19,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--limit", type=int, default=30)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--output", type=Path, default=PROJECT_ROOT / "results" / "benchmark.json")
+    parser.add_argument(
+        "--multipart-only", action="store_true", help="Evaluate only complex content questions in the sampled set."
+    )
+    parser.add_argument("--output", type=Path)
     arguments = parser.parse_args()
     if not 1 <= arguments.limit <= 50:
         parser.error("--limit must be between 1 and 50")
@@ -37,12 +40,16 @@ def main() -> None:
     workflow = Workflow(registry, retriever, Generator(settings))
     cases = load_cases(settings.dataset_path / "evaluation" / "evaluation_set.csv")
     try:
-        report = run_benchmark(workflow, user, cases, arguments.limit, arguments.seed)
+        report = run_benchmark(
+            workflow, user, cases, arguments.limit, arguments.seed, multipart_only=arguments.multipart_only,
+        )
     except ValueError as exc:
         parser.exit(1, f"{exc}\n")
-    arguments.output.parent.mkdir(parents=True, exist_ok=True)
-    arguments.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"Saved {len(report['case_ids'])} measured cases to {arguments.output}.")
+    filename = "benchmark-multipart.json" if arguments.multipart_only else "benchmark.json"
+    output = arguments.output or PROJECT_ROOT / "results" / filename
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"Saved {len(report['case_ids'])} measured cases to {output}.")
 
 
 if __name__ == "__main__":

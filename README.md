@@ -45,6 +45,8 @@ On Linux, use the same modules with the activated environment's `python`. The Sw
 
 Use the administrator's Evaluation Dashboard or run `python -m scripts.run_evaluation --seed 42 --limit 30`. The CLI writes the measured report to `results/benchmark.json`. The official CSV contains generated reference answers and has no gold passage IDs. Precision@K, Recall@K and MRR therefore appear as N/A. Token overlap is a lexical baseline for reviewing answer similarity.
 
+For a focused multi-part run, use `python -m scripts.run_evaluation --seed 42 --limit 30 --multipart-only` or select the matching checkbox in the dashboard. The runner samples the same 30 questions, then evaluates the official Content Retrieval Complex cases across all three modes. The CLI saves this report to `results/benchmark-multipart.json`.
+
 The first automated checks live in `tests/test_foundation.py`. Run them later with `python -m pytest` after installing the pinned requirements.
 
 [Architecture and access controls](ARCHITECTURE.md) · [Design decisions](DESIGN_DECISIONS.md) · [Validation status](REPORT.md)

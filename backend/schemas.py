@@ -132,6 +132,7 @@ class Citation(BaseModel):
     passage: int = Field(ge=1)
     source_url: AnyHttpUrl | None = None
     quote: str | None = None
+    question_part: int | None = Field(default=None, ge=1)
 
 
 class RetrievedChunk(BaseModel):

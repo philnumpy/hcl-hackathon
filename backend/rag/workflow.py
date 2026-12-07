@@ -11,10 +11,12 @@ from langgraph.graph import END, START, StateGraph
 from backend.database import Registry
 from backend.rag.comparison import compare_sections, section_texts
 from backend.rag.generation import Generator
-from backend.rag.versions import classify, compare_focus, resolve, resolve_compare_targets
+from backend.rag.question_parts import QuestionPart, compares_provisions, merge_evidence, question_parts
+from backend.rag.versions import classify, compare_focus, resolve, resolve_compare_targets, snapshot_dates
 from backend.retrieval.hybrid import HybridRetriever
 from backend.schemas import (
     AnswerResponse,
+    Citation,
     CompareRequest,
     ComparisonTarget,
     DocumentMetadata,
@@ -119,6 +121,20 @@ _INJECTION = re.compile(
 )
 
 
+def _format_excerpts(citations: list[Citation], parts: list[QuestionPart]) -> str:
+    if not parts:
+        return "\n\n".join(f"“{citation.quote}”" for citation in citations)
+
+    sections = []
+    for index, part in enumerate(parts, start=1):
+        quotes = "\n".join(f"“{citation.quote}”" for citation in citations if citation.question_part == index)
+        sections.append(f"Part {index} · {part.label}\n{quotes or 'No verified excerpt for this part.'}")
+    unassigned = "\n".join(f"“{citation.quote}”" for citation in citations if citation.question_part is None)
+    if unassigned:
+        sections.append(f"Other verified excerpts\n{unassigned}")
+    return "\n\n".join(sections)
+
+
 class QueryState(TypedDict, total=False):
     query_id: str
     user: User
@@ -126,6 +142,7 @@ class QueryState(TypedDict, total=False):
     mode: str
     intent: QueryIntent
     candidates: list[DocumentMetadata]
+    parts: list[QuestionPart]
     timings: dict[str, float]
     version_note: str
     evidence: list[RetrievedChunk]
@@ -152,14 +169,20 @@ class Workflow:
 
     def _resolve(self, state: QueryState) -> QueryState:
         start = perf_counter()
-        intent = classify(state["request"])
-        timings = {"intent": (perf_counter() - start) * 1000}
         query_id, user, request = state["query_id"], state["user"], state["request"]
+        intent = classify(request)
         if _INJECTION.search(request.question):
-            return {"timings": timings, "response": AnswerResponse(
+            return {"timings": {"intent": (perf_counter() - start) * 1000}, "response": AnswerResponse(
                 query_id=query_id, status=ResponseStatus.INSUFFICIENT, intent=intent,
                 answer="Please ask a question about the policy documents.",
             )}
+
+        parts = question_parts(request.question) if intent is not QueryIntent.LIST_VERSIONS else []
+        if intent is QueryIntent.COMPARE and compares_provisions(request.question, parts):
+            dates = snapshot_dates(request.question)
+            if len(dates) < 2:
+                intent = QueryIntent.HISTORICAL if dates or request.version else QueryIntent.QUESTION
+        timings = {"intent": (perf_counter() - start) * 1000}
 
         start = perf_counter()
         documents = self.registry.documents(user)
@@ -195,14 +218,28 @@ class Workflow:
             return {"timings": timings, "response": AnswerResponse(
                 query_id=query_id, status=status, intent=intent, answer=version_note,
             )}
-        return {"intent": intent, "timings": timings, "candidates": candidates, "version_note": version_note}
+        return {
+            "intent": intent, "timings": timings, "candidates": candidates, "version_note": version_note, "parts": parts,
+        }
 
     def _retrieve(self, state: QueryState) -> QueryState:
         timings = dict(state["timings"])
-        evidence = self.retriever.search(
-            state["user"], state["request"].question,
-            [document.document_id for document in state["candidates"]], timings, mode=state["mode"],
-        )
+        document_ids = [document.document_id for document in state["candidates"]]
+        parts = state.get("parts", [])
+        question = state["request"].question
+        if not parts:
+            evidence = self.retriever.search(state["user"], question, document_ids, timings, mode=state["mode"])
+        else:
+            rankings = []
+            # The full question is a fallback for evidence about how the parts relate.
+            for query in [*(part.search_query for part in parts), question]:
+                stages: dict[str, float] = {}
+                rankings.append(self.retriever.search(
+                    state["user"], query, document_ids, stages, mode=state["mode"],
+                ))
+                for stage, elapsed in stages.items():
+                    timings[stage] = timings.get(stage, 0.0) + elapsed
+            evidence = merge_evidence(rankings, self.retriever.settings.final_top_k)
         return {"evidence": evidence, "timings": timings}
 
     def _generate(self, state: QueryState) -> QueryState:
@@ -219,12 +256,14 @@ class Workflow:
         )
         if evidence:
             try:
-                status, citations, usage = self.generator.select(state["request"].question, evidence, timings)
+                parts = state.get("parts", [])
+                options = {"question_parts": [part.label for part in parts]} if parts else {}
+                status, citations, usage = self.generator.select(state["request"].question, evidence, timings, **options)
                 response.token_usage = usage
                 if citations:
                     response.status = ResponseStatus(status)
                     response.citations = citations
-                    extracts = "\n\n".join(f"“{citation.quote}”" for citation in citations)
+                    extracts = _format_excerpts(citations, parts)
                     response.answer = (
                         "The retrieved sources contain conflicting passages:\n\n" + extracts
                         if response.status is ResponseStatus.CONFLICT else extracts

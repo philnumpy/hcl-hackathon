@@ -216,8 +216,12 @@ def evaluation(client: APIClient) -> None:
     with st.form("benchmark"):
         seed = st.number_input("Random seed", value=42, step=1)
         limit = st.slider("Maximum questions", min_value=1, max_value=50, value=30)
+        multipart_only = st.checkbox("Evaluate only complex content questions from the sample")
         if st.form_submit_button("Run benchmark", type="primary"):
-            client.call("POST", "/evaluation/run", json={"seed": seed, "limit": limit})
+            client.call(
+                "POST", "/evaluation/run",
+                json={"seed": seed, "limit": limit, "multipart_only": multipart_only},
+            )
     st.button("Refresh results")
     report = client.call("GET", "/evaluation/results")
     if report["status"] == "running":

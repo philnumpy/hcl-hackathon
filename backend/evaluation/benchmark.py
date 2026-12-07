@@ -14,6 +14,7 @@ from backend.rag.workflow import Workflow
 from backend.schemas import EvaluationCase, EvaluationResult, QueryRequest, User
 
 _WORD = re.compile(r"\w+")
+_MULTIPART_CASE_TYPE = "content retrieval complex"
 
 
 def load_cases(path: Path) -> list[EvaluationCase]:
@@ -27,7 +28,9 @@ def load_cases(path: Path) -> list[EvaluationCase]:
         ]
 
 
-def sample_cases(cases: list[EvaluationCase], limit: int, seed: int) -> list[EvaluationCase]:
+def sample_cases(
+    cases: list[EvaluationCase], limit: int, seed: int, *, multipart_only: bool = False
+) -> list[EvaluationCase]:
     groups: dict[str, list[EvaluationCase]] = defaultdict(list)
     for case in cases:
         groups[case.type].append(case)
@@ -41,6 +44,9 @@ def sample_cases(cases: list[EvaluationCase], limit: int, seed: int) -> list[Eva
                 result.append(groups[case_type].pop())
             if len(result) == limit:
                 break
+    if multipart_only:
+        # Filter the sampled set so focused runs keep the same cases as the full benchmark.
+        return [case for case in result if case.type.casefold() == _MULTIPART_CASE_TYPE]
     return result
 
 
@@ -69,7 +75,8 @@ def _mean_metric(rows: list[EvaluationResult], key: str) -> float | None:
 
 
 def run_benchmark(
-    workflow: Workflow, user: User, cases: list[EvaluationCase], limit: int, seed: int
+    workflow: Workflow, user: User, cases: list[EvaluationCase], limit: int, seed: int,
+    *, multipart_only: bool = False,
 ) -> dict:
     if not cases:
         raise ValueError("The official evaluation set is empty")
@@ -93,7 +100,9 @@ def run_benchmark(
         cases = eligible
     if not cases:
         raise ValueError("No benchmark questions can be matched to the indexed development subset")
-    cases = sample_cases(cases, limit, seed)
+    cases = sample_cases(cases, limit, seed, multipart_only=multipart_only)
+    if not cases:
+        raise ValueError("The sampled benchmark has no Content Retrieval Complex questions")
 
     runs: dict[str, list[dict]] = {}
     summary: dict[str, dict] = {}
@@ -135,6 +144,8 @@ def run_benchmark(
         }
     return {
         "seed": seed,
+        "sample_limit": limit,
+        "multipart_only": multipart_only,
         "case_ids": [case.case_id for case in cases],
         "dataset_revision": revision,
         "index_profile": workflow.retriever.vectors.profile,

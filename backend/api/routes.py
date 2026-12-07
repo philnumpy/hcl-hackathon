@@ -200,12 +200,15 @@ def review(
 class RunRequest(BaseModel):
     limit: int = Field(default=30, ge=1, le=50)
     seed: int = 42
+    multipart_only: bool = False
 
 
 def _evaluation_job(context: Services, user: User, request: RunRequest, scope: frozenset[str]) -> None:
     try:
         cases = load_cases(context.settings.dataset_path / "evaluation" / "evaluation_set.csv")
-        result = run_benchmark(context.workflow, user, cases, request.limit, request.seed)
+        result = run_benchmark(
+            context.workflow, user, cases, request.limit, request.seed, multipart_only=request.multipart_only,
+        )
         report = {"status": "complete", **result}
     except Exception:
         report = {"status": "error", "detail": "Check the indexed corpus and evaluation configuration."}
