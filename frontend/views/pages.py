@@ -104,6 +104,7 @@ def chat(client: APIClient, user: dict, documents: list[dict]) -> None:
             record["user"]["user_id"] != user["user_id"]
             or response["intent"] == "compare"
             or response["query_id"] in paired
+            or response["query_id"] not in questions  # this session's conversation only; older answers are in Audit
         ):
             continue
         question = questions.get(response["query_id"])
