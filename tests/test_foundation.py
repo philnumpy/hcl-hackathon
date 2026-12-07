@@ -174,3 +174,45 @@ def test_retrieval_only_ranks_authorized_documents(tmp_path, snapshot):
     retriever = HybridRetriever(registry, Vectors(), Models(), Settings(_env_file=None))
     evidence = retriever.search(employee, "general processing", [restricted.document_id, permitted.document_id], {})
     assert [chunk.citation.document_id for chunk in evidence] == [permitted.document_id]
+
+
+def test_generator_rotates_groq_keys_on_rate_limit(monkeypatch):
+    import httpx
+    from groq import RateLimitError
+
+    from backend.rag import generation
+    from backend.rag.generation import Generator
+
+    request = httpx.Request("POST", "https://api.groq.com")
+    limited = RateLimitError(
+        "rate limited", response=httpx.Response(429, headers={"retry-after": "1"}, request=request), body=None
+    )
+    calls: list[str] = []
+
+    class Fake:
+        def __init__(self, name, failures):
+            self.name, self.failures = name, failures
+
+        def invoke(self, messages):
+            calls.append(self.name)
+            if self.failures:
+                self.failures -= 1
+                raise limited
+            return {"key": self.name}
+
+    settings = Settings(_env_file=None, groq_api_key="a", groq_api_keys="b, c,a", groq_model="m")
+    generator = Generator(settings)
+    assert generator._api_keys() == ["a", "b", "c"]
+
+    generator.__dict__["models"] = [Fake("a", 1), Fake("b", 0), Fake("c", 0)]
+    assert generator._invoke([]) == {"key": "b"}  # a is limited, so the next key answers
+    assert generator._invoke([]) == {"key": "b"}  # calls rotate: this one starts at b
+    assert calls == ["a", "b", "b"]
+
+    pauses: list[float] = []
+    monkeypatch.setattr(generation, "sleep", pauses.append)
+    calls.clear()
+    generator.__dict__["models"] = [Fake("a", 1), Fake("b", 1)]
+    generator._turn = iter(range(100))
+    assert generator._invoke([]) == {"key": "a"}  # both limited once: wait retry-after, then retry
+    assert pauses == [1.0] and calls == ["a", "b", "a"]

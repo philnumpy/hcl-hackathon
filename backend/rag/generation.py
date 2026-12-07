@@ -2,9 +2,12 @@
 
 import json
 from functools import cached_property
-from time import perf_counter
+from itertools import count
+from threading import Lock
+from time import perf_counter, sleep
 from typing import Literal
 
+from groq import RateLimitError
 from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field
 
@@ -54,23 +57,66 @@ def _citations(selection: EvidenceSelection, evidence: list[RetrievedChunk]) -> 
     return result
 
 
+def _retry_after(exc: RateLimitError) -> float:
+    """Seconds Groq asks us to wait, from the retry-after header; 2 s if absent."""
+    try:
+        return min(max(float(exc.response.headers.get("retry-after", 2)), 0.5), 60.0)
+    except (AttributeError, TypeError, ValueError):
+        return 2.0
+
+
 class Generator:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._turn = count()
+        self._turn_lock = Lock()
+
+    def _api_keys(self) -> list[str]:
+        settings = self.settings
+        keys = [settings.groq_api_key.get_secret_value()] if settings.groq_api_key else []
+        if settings.groq_api_keys:
+            keys += [key.strip() for key in settings.groq_api_keys.get_secret_value().split(",")]
+        return list(dict.fromkeys(key for key in keys if key))
 
     @cached_property
-    def model(self):
+    def models(self) -> list:
         settings = self.settings
-        if not settings.groq_api_key or not settings.groq_api_key.get_secret_value() or not settings.groq_model:
+        keys = self._api_keys()
+        if not keys or not settings.groq_model:
             raise RuntimeError("Configure the Groq key and a model that supports structured output")
-        return ChatGroq(
-            model=settings.groq_model,
-            api_key=settings.groq_api_key,
-            temperature=settings.temperature,
-            max_tokens=settings.max_output_tokens,
-            timeout=20,
-            max_retries=0,
-        ).with_structured_output(EvidenceSelection, method="json_schema", include_raw=True)
+        return [
+            ChatGroq(
+                model=settings.groq_model,
+                api_key=key,
+                temperature=settings.temperature,
+                max_tokens=settings.max_output_tokens,
+                timeout=20,
+                max_retries=0,
+            ).with_structured_output(EvidenceSelection, method="json_schema", include_raw=True)
+            for key in keys
+        ]
+
+    @property
+    def model(self):
+        return self.models[0]
+
+    def _invoke(self, messages: list) -> dict:
+        """Spread calls across the keys; on a rate limit try the next key, then wait and retry."""
+        models = self.models
+        with self._turn_lock:
+            first = next(self._turn) % len(models)
+        deadline = perf_counter() + self.settings.groq_rate_limit_wait_seconds
+        while True:
+            waits: list[float] = []
+            for offset in range(len(models)):
+                try:
+                    return models[(first + offset) % len(models)].invoke(messages)
+                except RateLimitError as exc:
+                    waits.append(_retry_after(exc))
+            pause = min(waits)
+            if perf_counter() + pause > deadline:
+                raise RuntimeError("Every Groq key is rate limited")
+            sleep(pause)
 
     def select(
         self, question: str, evidence: list[RetrievedChunk], timings: dict[str, float]
@@ -88,7 +134,7 @@ class Generator:
         for _ in range(2):
             start = perf_counter()
             try:
-                response = self.model.invoke([("system", SYSTEM_PROMPT + correction), ("human", payload)])
+                response = self._invoke([("system", SYSTEM_PROMPT + correction), ("human", payload)])
             finally:
                 timings["llm"] = timings.get("llm", 0.0) + (perf_counter() - start) * 1000
             for key, value in (getattr(response["raw"], "usage_metadata", None) or {}).items():
