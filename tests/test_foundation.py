@@ -271,6 +271,10 @@ def test_quote_matching_ignores_spacing_and_markdown_but_stays_verbatim():
     assert found == "21New arrangements with respect to governance" and found in source
     found = _locate('(b) the trustees, and "partners"', source)
     assert found == "(b)the  trustees, and “partners”" and found in source
+    # Editorial footnote links inside the sentence are skipped
+    linked = '(a)has the meaning given by [[F1](#commentary-c21907921 "View the commentary text")section 1(1)];'
+    found = _locate("(a) has the meaning given by section 1(1);", linked)
+    assert found == linked and found in linked
     # Invented or altered wording is still rejected
     assert _locate("(b) the directors", source) is None
     assert _locate("short", source) is None

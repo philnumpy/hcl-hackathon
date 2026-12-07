@@ -31,16 +31,20 @@ SYSTEM_PROMPT = (
 
 # Characters ignored when matching a quote to its source: whitespace and Markdown emphasis or
 # heading marks. Typographic quotes and dashes are matched to their ASCII forms.
-_IGNORED = set("*#`") | {" ", "\t", "\n", "\r", " "}
+_IGNORED = set("*#`[]") | {" ", "\t", "\n", "\r", " "}
 _EQUIVALENT = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'", "–": "-", "—": "-"})
+# Editorial footnote links inside legislation text, e.g. [F1](#commentary-c219 "View the commentary
+# text for this item"). Models quote the sentence without them.
+_FOOTNOTE_LINK = re.compile(r"\[[A-Z]?\d+\]\(#[^)]*\)")
 
 
 def _normalized(text: str) -> tuple[str, list[int]]:
     """Text without ignored characters, lower-cased, with each kept character's original index."""
+    skipped = {index for match in _FOOTNOTE_LINK.finditer(text) for index in range(*match.span())}
     chars: list[str] = []
     positions: list[int] = []
     for index, char in enumerate(text):
-        if char in _IGNORED or char.isspace():
+        if index in skipped or char in _IGNORED or char.isspace():
             continue
         char = char.translate(_EQUIVALENT)
         lower = char.lower()
