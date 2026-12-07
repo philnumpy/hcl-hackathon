@@ -9,7 +9,7 @@ from threading import Lock
 from time import perf_counter, sleep
 from typing import Literal
 
-from groq import BadRequestError, RateLimitError
+from groq import APIConnectionError, BadRequestError, RateLimitError
 from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field
 
@@ -119,6 +119,7 @@ def _citations(selection: EvidenceSelection, evidence: list[RetrievedChunk]) -> 
 
 
 JSON_RETRIES = 3
+NETWORK_RETRIES = 3
 
 
 _TRY_AGAIN = re.compile(r"try again in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?")
@@ -186,6 +187,7 @@ class Generator:
             first = next(self._turn) % len(models)
         deadline = perf_counter() + self.settings.groq_rate_limit_wait_seconds
         json_failures = 0
+        network_failures = 0
         while True:
             waits: list[float] = []
             for offset in range(len(models)):
@@ -193,12 +195,19 @@ class Generator:
                     return models[(first + offset) % len(models)].invoke(messages)
                 except RateLimitError as exc:
                     waits.append(_retry_after(exc))
+                except APIConnectionError:
+                    # DNS failures and timeouts on the local network (APITimeoutError is a
+                    # subclass): wait briefly and try the next key, up to NETWORK_RETRIES times.
+                    network_failures += 1
+                    if network_failures > NETWORK_RETRIES:
+                        raise
+                    sleep(min(2.0 * network_failures, 8.0))
                 except BadRequestError as exc:
                     if "json_validate_failed" not in str(exc) or json_failures >= JSON_RETRIES:
                         raise
                     json_failures += 1
             if not waits:
-                continue  # only empty-JSON failures this round; JSON_RETRIES bounds the loop
+                continue  # only empty-JSON or network failures; JSON_RETRIES and NETWORK_RETRIES bound the loop
             pause = min(waits)
             if perf_counter() + pause > deadline:
                 # Fail now rather than sleep towards a deadline the wait cannot meet (e.g. the

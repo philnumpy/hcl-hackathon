@@ -446,3 +446,34 @@ def test_comparison_aligns_renamed_headings_and_reports_editorial_changes():
     late = type("M", (), {"version": PolicyVersion(label="2012-05-03"), "title": "Localism Act 2011 - Part 8"})()
     answer = _describe_changes(rows, early, late, "What changed to section 186?")
     assert "editorial notes differ" in answer and "Later note: “I2 S. 186 in force at 1.4.2012" in answer
+
+
+def test_generator_retries_network_errors(monkeypatch):
+    import httpx
+    from groq import APIConnectionError
+
+    from backend.rag import generation
+    from backend.rag.generation import NETWORK_RETRIES, Generator
+
+    monkeypatch.setattr(generation, "sleep", lambda seconds: None)
+    request = httpx.Request("POST", "https://api.groq.com")
+
+    class Fake:
+        def __init__(self, failures):
+            self.failures, self.calls = failures, 0
+
+        def invoke(self, messages):
+            self.calls += 1
+            if self.failures:
+                self.failures -= 1
+                raise APIConnectionError(request=request)  # e.g. a DNS failure on the laptop
+            return {"ok": True}
+
+    generator = Generator(Settings(_env_file=None, groq_api_key="a", groq_model="m"))
+    generator.__dict__["models"] = [Fake(2)]
+    assert generator._invoke([]) == {"ok": True}
+    down = Fake(100)
+    generator.__dict__["models"] = [down]
+    with pytest.raises(APIConnectionError):
+        generator._invoke([])
+    assert down.calls == NETWORK_RETRIES + 1
