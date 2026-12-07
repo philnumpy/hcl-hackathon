@@ -7,7 +7,7 @@ from threading import Lock
 from time import perf_counter, sleep
 from typing import Literal
 
-from groq import RateLimitError
+from groq import BadRequestError, RateLimitError
 from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field
 
@@ -57,6 +57,9 @@ def _citations(selection: EvidenceSelection, evidence: list[RetrievedChunk]) -> 
     return result
 
 
+JSON_RETRIES = 3
+
+
 def _retry_after(exc: RateLimitError) -> float:
     """Seconds Groq asks us to wait, from the retry-after header; 2 s if absent."""
     try:
@@ -101,11 +104,17 @@ class Generator:
         return self.models[0]
 
     def _invoke(self, messages: list) -> dict:
-        """Spread calls across the keys; on a rate limit try the next key, then wait and retry."""
+        """Spread calls across the keys; on a rate limit try the next key, then wait and retry.
+
+        gpt-oss occasionally returns an empty structured output for an identical request, which
+        Groq reports as 400 json_validate_failed. That is transient, so it is retried on the next
+        key, up to JSON_RETRIES times.
+        """
         models = self.models
         with self._turn_lock:
             first = next(self._turn) % len(models)
         deadline = perf_counter() + self.settings.groq_rate_limit_wait_seconds
+        json_failures = 0
         while True:
             waits: list[float] = []
             for offset in range(len(models)):
@@ -113,6 +122,12 @@ class Generator:
                     return models[(first + offset) % len(models)].invoke(messages)
                 except RateLimitError as exc:
                     waits.append(_retry_after(exc))
+                except BadRequestError as exc:
+                    if "json_validate_failed" not in str(exc) or json_failures >= JSON_RETRIES:
+                        raise
+                    json_failures += 1
+            if not waits:
+                continue  # only empty-JSON failures this round; JSON_RETRIES bounds the loop
             pause = min(waits)
             if perf_counter() + pause > deadline:
                 raise RuntimeError("Every Groq key is rate limited")

@@ -216,3 +216,46 @@ def test_generator_rotates_groq_keys_on_rate_limit(monkeypatch):
     generator._turn = iter(range(100))
     assert generator._invoke([]) == {"key": "a"}  # both limited once: wait retry-after, then retry
     assert pauses == [1.0] and calls == ["a", "b", "a"]
+
+
+def test_generator_retries_empty_structured_output():
+    import httpx
+    from groq import BadRequestError
+
+    from backend.rag.generation import JSON_RETRIES, Generator
+
+    request = httpx.Request("POST", "https://api.groq.com")
+
+    def bad_request(code):
+        body = {"error": {"message": "Failed", "code": code, "failed_generation": ""}}
+        return BadRequestError(f"Error code: 400 - {body}", response=httpx.Response(400, request=request), body=body)
+
+    class Fake:
+        def __init__(self, errors):
+            self.errors, self.calls = list(errors), 0
+
+        def invoke(self, messages):
+            self.calls += 1
+            if self.errors:
+                raise self.errors.pop(0)
+            return {"ok": True}
+
+    generator = Generator(Settings(_env_file=None, groq_api_key="a", groq_model="m"))
+
+    # Groq's random empty JSON is retried and then succeeds
+    generator.__dict__["models"] = [Fake([bad_request("json_validate_failed")] * 2)]
+    assert generator._invoke([]) == {"ok": True}
+
+    # It gives up after JSON_RETRIES retries
+    always = Fake([bad_request("json_validate_failed")] * 10)
+    generator.__dict__["models"] = [always]
+    with pytest.raises(BadRequestError):
+        generator._invoke([])
+    assert always.calls == JSON_RETRIES + 1
+
+    # Any other 400 is not retried
+    other = Fake([bad_request("invalid_api_key")])
+    generator.__dict__["models"] = [other]
+    with pytest.raises(BadRequestError):
+        generator._invoke([])
+    assert other.calls == 1
