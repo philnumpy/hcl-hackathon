@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     rerank_top_n: int = Field(default=20, ge=1, le=100)
     final_top_k: int = Field(default=5, ge=1, le=20)
     temperature: float = Field(default=0, ge=0, le=1)
-    max_output_tokens: int = Field(default=1024, ge=128)
+    max_output_tokens: int = Field(default=4096, ge=128)
 
     @model_validator(mode="after")
     def resolve_paths_and_validate_sizes(self) -> "Settings":
