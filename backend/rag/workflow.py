@@ -9,9 +9,9 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 
 from backend.database import Registry
-from backend.rag.comparison import compare_sections
+from backend.rag.comparison import compare_sections, section_texts
 from backend.rag.generation import Generator
-from backend.rag.versions import classify, resolve, resolve_compare_targets
+from backend.rag.versions import classify, compare_focus, resolve, resolve_compare_targets
 from backend.retrieval.hybrid import HybridRetriever
 from backend.schemas import (
     AnswerResponse,
@@ -26,6 +26,91 @@ from backend.schemas import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+_FOOTNOTE = re.compile(r"\[[A-Z]?\d+\]\(#[^)]*\)")
+_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+# Editorial annotations in legislation.gov.uk text: I14 (commencement), F15 (amendment), C3, M1, E2,
+# their headings, and notes such as "S. 94(2A) inserted (...) by ...".
+_ANNOTATION = re.compile(
+    r"^\s*(?:[IFCEMPX]\d+(?:\b|[A-Z])"
+    r"|(?:Textual Amendments|Commencement Information|Modifications etc|Marginal Citations|Extent Information)\b"
+    r"|(?:S|Ss|Sch|Para|Paras|Pt|Art|Reg)\.\s*\d)"
+)
+_STOPWORDS = set(
+    "what which when where were was have has that this with from into between version versions snapshot "
+    "change changes changed made introduced regarding about under their there them they does section part "
+    "schedule paragraph act".split()
+)
+
+
+def _readable(text: str) -> str:
+    text = _LINK.sub(r"\1", _FOOTNOTE.sub("", text)).replace("[", "").replace("]", "")
+    text = " ".join(text.split()).strip("* ")
+    return text if len(text) <= 400 else text[:399] + "…"
+
+
+def _words(text: str) -> set[str]:
+    return {word for word in re.findall(r"[a-z]{4,}", text.casefold()) if word not in _STOPWORDS}
+
+
+def _describe_changes(
+    rows, first: DocumentMetadata, second: DocumentMetadata, question: str = "", limit: int = 3
+) -> str:
+    """State what changed between two snapshots, quoting only lines from the source text.
+
+    Sections whose heading or changed text shares words with the question come first, so a
+    question "regarding the Commissioner's international role" shows that change, and editorial
+    annotations (commencement and amendment notes) are left out of the quoted lines."""
+    earlier_label, later_label = first.version.label or "first", second.version.label or "second"
+    head = f"Between the {earlier_label} and {later_label} snapshots of {first.title}:"
+    asked = _words(question)
+
+    def lines(row, sign: str, notes: bool = False) -> list[str]:
+        """Changed source lines; editorial notes only when `notes` (then only notes)."""
+        if row.status != "modified":
+            text = row.first if sign == "-" else row.second
+            raw = (text or "").splitlines()
+        else:
+            raw = [line[1:] for line in row.changes if line.startswith(sign) and not line.startswith(sign * 3)]
+        readable = [_readable(line) for line in raw if line.strip()]
+        return [line for line in readable if bool(_ANNOTATION.match(line)) == notes]
+
+    def relevance(row) -> int:
+        heading = _words(_readable(row.section.rsplit(" / ", 1)[-1]))
+        changed = _words(" ".join(lines(row, "-") + lines(row, "+")))
+        return 3 * len(asked & heading) + len(asked & changed)
+
+    changed = [row for row in rows if row.status != "unchanged" and (lines(row, "-") or lines(row, "+"))]
+    changed.sort(key=relevance, reverse=True)
+    parts = []
+    for row in changed[:limit]:
+        heading = _readable(row.section.rsplit(" / ", 1)[-1])
+        if row.status == "only_in_first":
+            body = [f"“{heading}” appears in the {earlier_label} snapshot but not in the {later_label} snapshot."]
+            body += [f"- Earlier: “{text}”" for text in lines(row, "-")[:3]]
+        elif row.status == "only_in_second":
+            body = [f"“{heading}” appears in the {later_label} snapshot but not in the {earlier_label} snapshot."]
+            body += [f"- Later: “{text}”" for text in lines(row, "+")[:3]]
+        else:
+            body = [f"{heading}:"]
+            body += [f"- Earlier: “{text}”" for text in lines(row, "-")[:4]]
+            body += [f"- Later: “{text}”" for text in lines(row, "+")[:4]]
+        parts.append("\n".join(body))
+    if not parts:
+        # Only editorial notes differ (e.g. a new commencement or amendment note): report those.
+        noted = [row for row in rows if row.status == "modified" and (lines(row, "-", True) or lines(row, "+", True))]
+        noted.sort(key=relevance, reverse=True)
+        for row in noted[:limit]:
+            body = [f"{_readable(row.section.rsplit(' / ', 1)[-1])}: the legislation text is unchanged; its editorial notes differ."]
+            body += [f"- Earlier note: “{text}”" for text in lines(row, "-", True)[:3]]
+            body += [f"- Later note: “{text}”" for text in lines(row, "+", True)[:3]]
+            parts.append("\n".join(body))
+        if not parts:
+            return f"{head} the wording of the compared sections did not change."
+        return "\n\n".join([head, *parts])
+    more = len(changed) - len(parts)
+    return "\n\n".join([head, *parts]) + (f"\n\n{more} more changed sections are listed in the comparison." if more > 0 else "")
 
 _INJECTION = re.compile(
     r"\b(?:ignore|override)\b.{0,50}\b(?:previous|system)\b.{0,20}\binstructions\b"
@@ -81,15 +166,19 @@ class Workflow:
         candidates, version_note = resolve(request, intent, documents)
         timings["versions"] = (perf_counter() - start) * 1000
         if intent is QueryIntent.COMPARE:
-            targets = resolve_compare_targets(request, documents)
+            def contains_focus(document: DocumentMetadata) -> bool:
+                source = self.registry.document_source(user, document.document_id)  # authorized only
+                return bool(source and compare_focus(request.question, section_texts(source)))
+
+            targets, compare_note = resolve_compare_targets(request, documents, contains_focus)
             response = (
                 self._compare(query_id, user, CompareRequest(
                     first=ComparisonTarget(document_id=targets[0]),
                     second=ComparisonTarget(document_id=targets[1]),
-                ))
+                ), question=request.question, note=compare_note)
                 if targets else AnswerResponse(
                     query_id=query_id, status=ResponseStatus.CLARIFICATION, intent=intent,
-                    answer="Select two authorized documents or snapshots in Policy Comparison.",
+                    answer=compare_note,
                 )
             )
             return {"timings": {**timings, **response.latency_ms}, "response": response}
@@ -145,7 +234,12 @@ class Workflow:
                 response.answer = "Answer generation is unavailable. Check the Groq model configuration."
         return {"response": response, "timings": timings}
 
-    def _compare(self, query_id: str, user: User, request: CompareRequest) -> AnswerResponse:
+    def _compare(
+        self, query_id: str, user: User, request: CompareRequest,
+        question: str | None = None, note: str | None = None,
+    ) -> AnswerResponse:
+        """Compare two authorized records. From chat, `question` narrows the comparison to the
+        section, paragraph or heading it names, and the answer states the changed lines."""
         start = perf_counter()
         response = AnswerResponse(
             query_id=query_id, status=ResponseStatus.CLARIFICATION, intent=QueryIntent.COMPARE,
@@ -158,9 +252,15 @@ class Workflow:
         if not first or not second:
             return response
         chunks = self.registry.chunks([first.metadata.document_id, second.metadata.document_id])
-        rows, evidence, total = compare_sections(first, second, chunks, request.clause)
+        focus: list[str] = []
+        if question:
+            texts = section_texts(first)
+            for label, text in section_texts(second).items():
+                texts[label] = f"{texts.get(label, '')}\n{text}"
+            focus = compare_focus(question, texts)
+        rows, evidence, total = compare_sections(first, second, chunks, request.clause, focus or None)
         response.versions = [first.metadata, second.metadata]
-        response.version_decision = "Compared the two explicitly selected records."
+        response.version_decision = note or "Compared the two explicitly selected records."
         response.latency_ms["comparison"] = (perf_counter() - start) * 1000
         if not rows:
             response.status = ResponseStatus.INSUFFICIENT
@@ -171,6 +271,8 @@ class Workflow:
         response.evidence = evidence
         response.citations = [chunk.citation for chunk in evidence]
         response.answer = f"Compared {len(rows)} of {total} matching sections from the selected sources."
+        if question:
+            response.answer = _describe_changes(rows, first.metadata, second.metadata, question)
         if any(row.status.startswith("only_in") for row in rows):
             response.answer += " Unmatched headings alone cannot establish that a clause was added or removed."
         return response

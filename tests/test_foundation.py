@@ -18,7 +18,7 @@ from backend.rag.generation import EvidenceSelection, _citations
 from backend.rag.versions import classify, resolve
 from backend.config import Settings
 from backend.retrieval.hybrid import HybridRetriever, fuse
-from backend.schemas import Category, PolicyVersion, QueryIntent, QueryRequest, Role, User
+from backend.schemas import Category, ClauseComparison, PolicyVersion, QueryIntent, QueryRequest, Role, User
 
 
 @pytest.fixture
@@ -294,3 +294,129 @@ def test_retry_after_reads_daily_limit_message():
         message, response=httpx.Response(429, headers={"retry-after": "7"}, request=request), body=None
     )
     assert _retry_after(with_header) == 7.0
+
+
+def _family(metadata, part: str):
+    """The same snapshot, presented as another part of the act (a different document family)."""
+    return metadata.model_copy(update={
+        "document_id": f"{metadata.document_id}-{part}",
+        "policy_id": metadata.policy_id.replace("part_2", part),
+        "title": metadata.title.replace("Part 2", part.replace("_", " ").title()),
+    })
+
+
+def test_two_version_questions_route_to_comparison(snapshot):
+    from backend.rag.versions import resolve_compare_targets
+
+    early, late = snapshot("2018-05-25").metadata, snapshot("2022-01-01").metadata
+    for question in (
+        "What change was made to section 4 of the Data Protection Act 2018 Part 2 between its 2018-05-25 "
+        "version and its 2022-01-01 version?",
+        "What were the rules in the Data Protection Act 2018 Part 2 on 1 January 2022 and on 25 May 2018?",
+    ):
+        request = QueryRequest(question=question)
+        assert classify(request) == QueryIntent.COMPARE
+        targets, note = resolve_compare_targets(request, [early, late])
+        assert targets == [early.document_id, late.document_id]  # earlier snapshot first
+        assert "2018-05-25 and 2022-01-01" in note
+    # One date is still an ordinary historical question
+    assert classify(QueryRequest(question="What applied on 2018-05-25?")) == QueryIntent.HISTORICAL
+
+
+def test_two_version_routing_asks_when_ambiguous_or_missing(snapshot):
+    from backend.rag.versions import resolve_compare_targets
+
+    early, late = snapshot("2018-05-25").metadata, snapshot("2022-01-01").metadata
+    other_early, other_late = _family(early, "part_3"), _family(late, "part_3")
+    documents = [early, late, other_early, other_late]
+    # Two families have both snapshots and the question names neither part: ask
+    vague = QueryRequest(question="What changed in the Data Protection Act 2018 between 2018-05-25 and 2022-01-01?")
+    targets, note = resolve_compare_targets(vague, documents)
+    assert targets == [] and "Several authorized documents" in note
+    # Naming the part resolves it
+    named = QueryRequest(question="What changed in Data Protection Act 2018 Part 3 between 2018-05-25 and 2022-01-01?")
+    assert resolve_compare_targets(named, documents)[0] == [other_early.document_id, other_late.document_id]
+    # A section number settles it when only one family contains that section
+    by_section = QueryRequest(question="What changed to section 7 of the Data Protection Act 2018 between 2018-05-25 and 2022-01-01?")
+    has_section_7 = {other_early.document_id, other_late.document_id}
+    targets, _ = resolve_compare_targets(by_section, documents, lambda document: document.document_id in has_section_7)
+    assert targets == [other_early.document_id, other_late.document_id]
+    # Other dates in the wording are ignored when they are not snapshot labels
+    extra = QueryRequest(question="What change was made to the bodies added on 6th April 2011 in Data Protection Act "
+                                  "2018 Part 2 between its 2018-05-25 version and its 2022-01-01 version?")
+    assert classify(extra) == QueryIntent.COMPARE
+    assert resolve_compare_targets(extra, documents)[0] == [early.document_id, late.document_id]
+    # A date with no snapshot lists the available ones
+    missing = QueryRequest(question="What changed in Data Protection Act 2018 Part 2 between 2018-05-25 and 2019-01-01?")
+    targets, note = resolve_compare_targets(missing, [early, late])
+    assert targets == [] and "2018-05-25, 2022-01-01" in note
+
+
+def test_two_version_routing_respects_access(tmp_path, snapshot):
+    from backend.rag.versions import resolve_compare_targets
+
+    registry = Registry(tmp_path / "app.db")
+    registry.initialize()
+    employee = User(user_id=uuid4().hex, username="employee", role=Role.EMPLOYEE)
+    hr = User(user_id=uuid4().hex, username="hr", role=Role.HR)
+    with registry.connection() as connection:
+        connection.executemany(
+            "INSERT INTO users VALUES (?, ?, ?, ?)", [(user.user_id, user.username, b"hash", user.role) for user in (employee, hr)]
+        )
+        for document in (snapshot("2018-05-25"), snapshot("2022-01-01")):
+            meta = document.metadata
+            connection.execute(
+                "INSERT INTO documents VALUES (?, ?, ?, ?, ?)",
+                (meta.document_id, meta.policy_id, meta.category, meta.model_dump_json(), document.model_dump_json()),
+            )
+    request = QueryRequest(question="What changed in Data Protection Act 2018 Part 2 between 2018-05-25 and 2022-01-01?")
+    # Employees may not read data protection documents: nothing is resolved or revealed
+    targets, note = resolve_compare_targets(request, registry.documents(employee))
+    assert targets == [] and "No authorized document" in note
+    assert len(resolve_compare_targets(request, registry.documents(hr))[0]) == 2
+
+
+def test_comparison_focus_and_change_description(snapshot):
+    from backend.rag.comparison import section_texts
+    from backend.rag.versions import compare_focus
+    from backend.rag.workflow import _describe_changes
+
+    first = snapshot("2018-05-25", "7(1) Notice must be given within 92 days.\n\nI14 S. 7 in force at Royal Assent")
+    second = snapshot("2022-01-01", "7(1) Notice must be given on or before 6 July.")
+    texts = section_texts(first)
+    assert compare_focus("What changed in paragraph 7 between ...", texts) == ["General processing"]
+    assert compare_focus("What changed to 'General processing' between ...", texts) == ["General processing"]
+    assert compare_focus("What changed in section 99 between ...", texts) == []
+    rows, _, _ = compare_sections(first, second, [], None, ["General processing"])
+    answer = _describe_changes(rows, first.metadata, second.metadata, "What changed in paragraph 7?")
+    assert "Between the 2018-05-25 and 2022-01-01 snapshots" in answer
+    assert "Earlier: “7(1) Notice must be given within 92 days.”" in answer
+    assert "Later: “7(1) Notice must be given on or before 6 July.”" in answer
+    assert "Royal Assent" not in answer  # editorial annotation left out
+
+
+def test_comparison_aligns_renamed_headings_and_reports_editorial_changes():
+    from backend.rag.comparison import _align
+    from backend.rag.workflow import _describe_changes
+
+    earlier = {
+        "**Part 7** U.K.Appeals against Revenue decisions on tax / Right of appealU.K.": "35(1) An appeal may be brought.",
+        "33Other definitionsU.K.": "(1) Definitions.",
+    }
+    later = {
+        "**Part 7**U.K.[[F1](#commentary-key-0af8 \"View\")Reviews and appeals] / Right of appealU.K.": "35(1) An appeal may be brought.\n(e) a determination",
+        "33[F2](#commentary-c1 \"View\")Other definitionsU.K.": "(1) Definitions.\n(6A) Sensitive processing.",
+    }
+    # A footnote link in the heading or a renamed parent heading is still the same section
+    assert set(_align(earlier, later)) == set(earlier)
+
+    first, second = "General processing", "General processing"
+    rows = [ClauseComparison(
+        section="186 CommencementE+W", status="modified", first=first, second=second,
+        changes=["--- first", "+++ second", "+I2 S. 186 in force at 1.4.2012 by S.I. 2012/628"],
+    )]
+    meta = PolicyVersion(label="2012-01-15")
+    early = type("M", (), {"version": meta, "title": "Localism Act 2011 - Part 8"})()
+    late = type("M", (), {"version": PolicyVersion(label="2012-05-03"), "title": "Localism Act 2011 - Part 8"})()
+    answer = _describe_changes(rows, early, late, "What changed to section 186?")
+    assert "editorial notes differ" in answer and "Later note: “I2 S. 186 in force at 1.4.2012" in answer

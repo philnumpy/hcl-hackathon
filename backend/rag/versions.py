@@ -2,6 +2,7 @@
 
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import date
 
 from backend.schemas import Category, DocumentMetadata, QueryIntent, QueryRequest
@@ -16,6 +17,7 @@ _WRITTEN_DATE = re.compile(
     r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(" + "|".join(_MONTHS) + r")\s+(\d{4})\b", re.I
 )
 _COMPARE = re.compile(r"\b(compare|comparison|differ(?:ence|ent)|what changed|changes between)\b", re.I)
+_CHANGE = re.compile(r"\b(chang\w*|amend\w*|introduc\w*|insert\w*|substitut\w*|repeal\w*|omit\w*|between)\b", re.I)
 _LIST = re.compile(r"\b(list|show|which|what)\b.*\b(versions|snapshots)\b", re.I)
 _NEWEST = re.compile(r"\b(latest|newest|most recent)\s+(?:available\s+)?(?:version|snapshot)\b", re.I)
 _OLDEST = re.compile(r"\b(oldest|earliest|first)\s+(?:available\s+)?(?:version|snapshot)\b", re.I)
@@ -42,6 +44,12 @@ def snapshot_dates(question: str) -> list[str]:
 
 def classify(request: QueryRequest) -> QueryIntent:
     if _COMPARE.search(request.question):
+        return QueryIntent.COMPARE
+    # Two different snapshot dates in one question ("What change was made ... between its
+    # 2009-04-01 version and its 2024-02-22 version", "What were the rules in version A and
+    # version B?") can only be answered by comparing the two snapshots.
+    dates = snapshot_dates(request.question)
+    if not request.version and (len(dates) == 2 or (len(dates) > 2 and _CHANGE.search(request.question))):
         return QueryIntent.COMPARE
     if _LIST.search(request.question) or _NEWEST.search(request.question) or _OLDEST.search(request.question):
         return QueryIntent.LIST_VERSIONS
@@ -132,13 +140,103 @@ def resolve(
     return result, note
 
 
-def resolve_compare_targets(request: QueryRequest, documents: list[DocumentMetadata]) -> list[str]:
+_SCHEDULE_PART = re.compile(r"\bschedule\s+(\d+[a-z]?)\s*,?\s*part\s+(\d+[a-z]?)\b|\bpart\s+(\d+[a-z]?)\s+of\s+schedule\s+(\d+[a-z]?)\b", re.I)
+_SCHEDULE = re.compile(r"\bschedule\s+(\d+[a-z]?)\b", re.I)
+_PART = re.compile(r"\bpart\s+(\d+[a-z]?)\b", re.I)
+
+
+def _locator(question: str) -> str | None:
+    """The part of an act a question names, in the corpus's policy-ID form (e.g. schedule_5_part_7)."""
+    if match := _SCHEDULE_PART.search(question):
+        schedule, part = (match[1], match[2]) if match[1] else (match[4], match[3])
+        return f"schedule_{schedule}_part_{part}".casefold()
+    if match := _SCHEDULE.search(question):
+        return f"schedule_{match[1]}".casefold()
+    if match := _PART.search(question):
+        return f"part_{match[1]}".casefold()
+    return None
+
+
+def resolve_compare_targets(
+    request: QueryRequest,
+    documents: list[DocumentMetadata],
+    contains_focus: Callable[[DocumentMetadata], bool] | None = None,
+) -> tuple[list[str], str]:
+    """Two authorized snapshots of one document family, earlier first, or a reason to clarify.
+
+    `contains_focus` tells whether a document has the section or paragraph the question names;
+    it settles questions such as "section 85(7) of the Equality Act 2010" when several parts of
+    the act have both snapshots."""
     scope = _policy_scope(request, documents)
     dates = snapshot_dates(request.question)
+    if len(dates) > 2:
+        # Other dates in the wording ("bodies added on 6th April 2011"): keep the snapshot labels.
+        labels = {document.version.label for document in scope}
+        dates = [value for value in dates if value in labels]
     if len(dates) != 2:
-        return []
-    matches = [[document for document in scope if document.version.label == label] for label in dates]
-    if all(len(group) == 1 for group in matches):
-        first, second = matches
-        return [first[0].document_id, second[0].document_id]
+        return [], "Select two authorized documents or snapshots in Policy Comparison."
+    families: dict[str, dict[str, list[DocumentMetadata]]] = defaultdict(lambda: defaultdict(list))
+    for document in scope:
+        families[document.policy_id][document.version.label or ""].append(document)
+    if locator := _locator(request.question):
+        named = {
+            policy_id: versions for policy_id, versions in families.items()
+            if policy_id.rsplit("/", 1)[-1] == locator or policy_id.rsplit("/", 1)[-1].startswith(f"{locator}_")
+        }
+        if named:
+            families = named
+    complete = {
+        policy_id: versions for policy_id, versions in families.items()
+        if all(len(versions.get(label, [])) == 1 for label in dates)
+    }
+    if len(complete) > 1 and contains_focus is not None:
+        focused = {
+            policy_id: versions for policy_id, versions in complete.items()
+            if any(contains_focus(versions[label][0]) for label in dates)
+        }
+        if focused:
+            complete = focused
+    if len(complete) == 1:
+        versions = next(iter(complete.values()))
+        earlier, later = sorted(dates)
+        return [versions[earlier][0].document_id, versions[later][0].document_id], (
+            f"Compared the {earlier} and {later} snapshots of {versions[earlier][0].title}."
+        )
+    if len(complete) > 1:
+        titles = sorted({versions[dates[0]][0].title for versions in complete.values()})
+        shown = "; ".join(titles[:5]) + ("; …" if len(titles) > 5 else "")
+        return [], f"Several authorized documents have both snapshots ({shown}). Name the part or schedule to compare."
+    if len(families) == 1:
+        versions = next(iter(families.values()))
+        available = ", ".join(sorted(label for label in versions if label))
+        return [], f"No authorized snapshot matches both dates. Available snapshots: {available}."
+    return [], "No authorized document has snapshots on both requested dates."
+
+
+_SECTION_NUMBER = re.compile(r"\bsection\s+(\d+[A-Z]?)\b", re.I)
+_PARAGRAPH_NUMBER = re.compile(r"\bparagraph\s+(\d+[A-Z]?)", re.I)
+_QUOTED = re.compile(r"[‘'“\"]([^'’”\"]{4,120})['’”\"]")
+
+
+def compare_focus(question: str, sections: dict[str, str]) -> list[str]:
+    """Section labels the question points at: a numbered section, a paragraph number, or a quoted
+    heading. Empty when the question names none of them, or none is found."""
+    def last_segment(label: str) -> str:
+        return label.rsplit(" / ", 1)[-1].lstrip("*# ")
+
+    if match := _SECTION_NUMBER.search(question):
+        number = re.compile(rf"^{re.escape(match[1])}(?![\d])", re.I)
+        found = [label for label in sections if number.match(last_segment(label))]
+        if found:
+            return found
+    if match := _PARAGRAPH_NUMBER.search(question):
+        number = re.compile(rf"(?:^|\n)\W*{re.escape(match[1])}(?![\d])", re.I)
+        found = [label for label, text in sections.items() if number.search(text)]
+        if found:
+            return found
+    for quoted in _QUOTED.findall(question):
+        needle = normalize_title(quoted)
+        found = [label for label in sections if needle and needle in normalize_title(label)]
+        if found:
+            return found
     return []
