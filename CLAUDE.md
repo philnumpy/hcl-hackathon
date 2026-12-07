@@ -1,32 +1,29 @@
 # HCL Hackathon: notes for Claude Code
 
-Team repo for a one-day hackathon. **The problem statement is not known yet**; the skeleton below is ready for an
-LLM + retrieval + structured-data app. Read `SETUP_STEPS.md` (environment) and `GITHUB_STEPS.md` (team workflow).
-`TEAM_GUIDE.md` will be added later.
+Team repo for the Policy Document Q&A and Compliance Evidence Assistant. Read `README.md` for the current layout
+and launch commands, `SETUP_STEPS.md` for environment setup, and `GITHUB_STEPS.md` for the team workflow.
 
 ## Layout
-- `app/` FastAPI backend · `ui/` Streamlit (+ Plotly) front end · `db/` SQLAlchemy / Postgres (Neon) code
-- `eval/` evaluation · `tests/` pytest · `scripts/` one-off utilities · `data/` local data, **gitignored** (only `.gitkeep` is tracked)
-- `download_models.py` downloads and times the local models (run once per laptop, with internet)
+- `backend/main.py` starts FastAPI, `backend/api/` defines routes, and `backend/services/` initializes the app's services.
+- `backend/database.py` manages SQLite. `backend/evaluation/` holds the benchmark used by the API and CLI.
+- `frontend/app.py` starts Streamlit and `frontend/views/` contains page views.
+- `tests/` contains pytest tests. `scripts/` contains setup, indexing, and benchmark commands.
+- Git ignores generated content in `data/`, `storage/`, and `results/`. `download_models.py` caches and checks the required models.
 
 ## Rules
-- **LLM: Groq only**, through the official `groq` SDK; use `instructor` + Pydantic for structured outputs.
-  Default model: `GROQ_MODEL` from `.env` (`openai/gpt-oss-20b`). Don't add OpenAI, Anthropic, Ollama or other providers.
-  Wrap calls in `tenacity` retries (Groq returns 429 on rate limits); use `diskcache` to cache LLM responses during development.
-- **Config from `.env`** via `pydantic-settings` / `python-dotenv`: `GROQ_API_KEY`, `GROQ_MODEL`, `DEVICE`, `DATABASE_URL`.
+- **LLM: Groq** through LangChain's `ChatGroq`, with Pydantic validation for structured output.
+  Configure the model via `GROQ_MODEL` in `.env`.
+- **Config from `.env`** via `pydantic-settings` / `python-dotenv`. See `.env.example` for the supported settings.
   `.env` is gitignored and must never be committed, printed or logged. New settings go in `.env.example` too (without values).
 - **Pinned versions**: `requirements.txt` pins everything; don't upgrade or add packages without telling the team.
   The RTX 4060 laptop installs the CUDA build of torch separately: never make pip replace it.
-- **Windows**: Python 3.11, Command Prompt commands in docs (`.venv\Scripts\activate.bat`), use `pathlib` for file paths.
+- **Windows**: Python 3.12 with the setup commands in `SETUP_STEPS.md`. Use `pathlib` for file paths.
 
 ## Retrieval stack (fixed by `download_models.py`)
 - Embeddings: `nomic-ai/nomic-embed-text-v1.5` (sentence-transformers). **Nomic needs prefixes**: `"search_document: "` on
   every indexed chunk, `"search_query: "` on every query. Without them retrieval quality silently drops.
-- Slow CPUs: `nomic-ai/nomic-embed-text-v1.5-Q` via FastEmbed (same prefixes), cache `~/.cache/fastembed`.
-- Reranker: `Alibaba-NLP/gte-reranker-modernbert-base` (`CrossEncoder`), plain text, **no** Nomic prefixes.
-- Vector store `chromadb`, keyword search `rank-bm25`; documents via `pymupdf` (keep page numbers), `python-docx`,
-  `openpyxl`; OCR for scanned pages with `rapidocr`; fuzzy matching of names/IDs with `rapidfuzz`.
-- SQL from the LLM must be parsed and guarded with `sqlglot`: SELECT only, table allowlist.
+- Reranker: `cross-encoder/ms-marco-MiniLM-L-6-v2` (`CrossEncoder`) takes plain text.
+- ChromaDB stores vectors, BM25 ranks authorized passages by keywords, and recursive chunking uses the embedding model's tokenizer.
 - At the venue set `HF_HUB_OFFLINE=1` so nothing waits on Wi-Fi.
 
 ## Git workflow

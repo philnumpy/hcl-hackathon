@@ -2,6 +2,17 @@
 
 Search historical UK legislation, compare document versions, and inspect the passages behind each answer. The assistant uses the original VersionQA-Legal Markdown and creates its own recursive chunks. Benchmark questions stay in the evaluation workflow.
 
+## Repository layout
+
+| Location | Purpose |
+| --- | --- |
+| `backend/main.py`, `backend/api/`, `backend/services/` | FastAPI entry point, HTTP routes, and service initialization |
+| `backend/ingestion/`, `backend/retrieval/`, `backend/rag/` | Document processing, search, and answer workflow |
+| `backend/evaluation/` | Benchmark logic shared by the API and CLI |
+| `frontend/app.py`, `frontend/views/` | Streamlit entry point, navigation, and views |
+| `scripts/`, `tests/` | Setup and benchmark commands, and automated checks |
+| `data/`, `storage/`, `results/` | Local dataset, runtime storage, and generated reports |
+
 ## Local setup
 
 Open this repository, `D:\HCL_hackathon\hcl-hackathon`, as your working directory. [SETUP_STEPS.md](SETUP_STEPS.md) contains dependency installation, Linux setup, and dataset download instructions.
