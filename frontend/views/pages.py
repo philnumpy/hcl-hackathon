@@ -70,7 +70,9 @@ def show_answer(response: dict) -> None:
                     st.link_button("Original source", citation["source_url"])
     total = response.get("latency_ms", {}).get("total")
     if total is not None:
-        st.caption(f"Response time {total / 1000:.2f} s")
+        mode = response.get("retrieval_mode")
+        detail = f" · {mode} retrieval" if mode and response.get("evidence") else ""
+        st.caption(f"Response time {total / 1000:.2f} s{detail}")
 
 
 def chat(client: APIClient, user: dict, documents: list[dict]) -> None:
@@ -86,25 +88,48 @@ def chat(client: APIClient, user: dict, documents: list[dict]) -> None:
     selected_version = st.selectbox(
         "Version", [None, *labels], format_func=lambda label: label or "Latest eligible version"
     )
+    compare_modes = st.toggle(
+        "Also answer with hybrid search",
+        help="Vector search is the default. Hybrid adds keyword (BM25) matching; the two answers are shown side by side.",
+    )
     history = client.call("GET", "/audit")
     questions = st.session_state.setdefault("questions", {})
+    pairs = st.session_state.setdefault("mode_pairs", {})  # vector query ID -> hybrid query ID
+    responses = {record["response"]["query_id"]: record["response"] for record in history}
+    paired = set(pairs.values())
     for record in reversed(history):
         response = record["response"]
-        if record["user"]["user_id"] != user["user_id"] or response["intent"] == "compare":
+        if (
+            record["user"]["user_id"] != user["user_id"]
+            or response["intent"] == "compare"
+            or response["query_id"] in paired
+        ):
             continue
         question = questions.get(response["query_id"])
         if question:
             with st.chat_message("user"):
                 st.text(question)
         with st.chat_message("assistant"):
-            show_answer(response)
+            other = responses.get(pairs.get(response["query_id"], ""))
+            if other:
+                left, right = st.columns(2)
+                with left:
+                    st.markdown("**Vector search** (default)")
+                    show_answer(response)
+                with right:
+                    st.markdown("**Hybrid search** (vector + keyword)")
+                    show_answer(other)
+            else:
+                show_answer(response)
     question = st.chat_input("Ask about a policy or version", max_chars=1500)
     if question:
+        body = {"question": question, "policy_id": selected, "version": selected_version}
         with st.spinner("Finding evidence…"):
-            response = client.call(
-                "POST", "/chat", json={"question": question, "policy_id": selected, "version": selected_version}
-            )
-        questions[response["query_id"]] = question
+            response = client.call("POST", "/chat", json={**body, "retrieval_mode": "vector"})
+            questions[response["query_id"]] = question
+            if compare_modes:
+                hybrid = client.call("POST", "/chat", json={**body, "retrieval_mode": "hybrid"})
+                pairs[response["query_id"]] = hybrid["query_id"]
         st.rerun()
 
 

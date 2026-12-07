@@ -293,7 +293,7 @@ class Workflow:
         self.registry.record_answer(user, response, error_code)
         return response
 
-    def ask(self, user: User, request: QueryRequest, mode: str = "reranked") -> AnswerResponse:
+    def ask(self, user: User, request: QueryRequest, mode: str = "vector") -> AnswerResponse:
         start = perf_counter()
         query_id = uuid4().hex
         try:
@@ -309,6 +309,7 @@ class Workflow:
                 answer="The evidence request could not be completed.",
             )
             error_code = f"request_failed:{type(exc).__name__}"
+        response.retrieval_mode = mode
         return self._finish(user, response, start, error_code)
 
     def compare(self, user: User, request: CompareRequest) -> AnswerResponse:

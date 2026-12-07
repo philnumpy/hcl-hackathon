@@ -487,3 +487,15 @@ def test_generator_retries_network_errors(monkeypatch):
     with pytest.raises(APIConnectionError):
         generator._invoke([])
     assert down.calls == NETWORK_RETRIES + 1
+
+
+def test_vector_search_is_the_default_retrieval_mode():
+    import inspect
+
+    from backend.rag.workflow import Workflow
+
+    assert QueryRequest(question="q").retrieval_mode == "vector"
+    assert QueryRequest(question="q", retrieval_mode="hybrid").retrieval_mode == "hybrid"
+    with pytest.raises(ValidationError):
+        QueryRequest(question="q", retrieval_mode="bm25")
+    assert inspect.signature(Workflow.ask).parameters["mode"].default == "vector"
