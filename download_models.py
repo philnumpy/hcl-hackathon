@@ -1,69 +1,47 @@
-"""Run once tonight on every laptop that will run the app, with internet,
-after installing requirements.txt:
+﻿"""Cache and smoke-test the two local models used by the assistant."""
 
-    python download_models.py
-
-It downloads every model into a permanent local cache (about 1.2 GB in total),
-so tomorrow works offline, and it times each step on this laptop.
-"""
+import argparse
 import os
-import time
-from pathlib import Path
 
-# FastEmbed would otherwise cache in the Windows temp folder, which Windows can clean up.
-FASTEMBED_CACHE = str(Path.home() / ".cache" / "fastembed")
-os.environ.setdefault("FASTEMBED_CACHE_PATH", FASTEMBED_CACHE)
-
-import torch  # noqa: E402
-from fastembed import TextEmbedding  # noqa: E402
-from rapidocr import RapidOCR  # noqa: E402
-from sentence_transformers import CrossEncoder, SentenceTransformer  # noqa: E402
-
-EMBED_MODEL = "nomic-ai/nomic-embed-text-v1.5"             # team-wide embedding model
-RERANK_MODEL = "Alibaba-NLP/gte-reranker-modernbert-base"  # cross-encoder reranker
-FAST_CPU_MODEL = "nomic-ai/nomic-embed-text-v1.5-Q"        # quantized Nomic for slow CPUs
-
-# Nomic REQUIRES these prefixes. Without them, retrieval quality quietly drops.
-DOC_PREFIX = "search_document: "
-QUERY_PREFIX = "search_query: "
+import numpy as np
+from dotenv import load_dotenv
+from huggingface_hub import snapshot_download
+from sentence_transformers import CrossEncoder, SentenceTransformer
 
 
-def timed(label, fn):
-    start = time.perf_counter()
-    result = fn()
-    print(f"{label:<36} {time.perf_counter() - start:6.2f} s")
-    return result
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--offline", action="store_true", help="Use only the local Hugging Face cache.")
+    args = parser.parse_args()
+    load_dotenv()
+
+    device = os.getenv("DEVICE", "cpu")
+    embed_id = os.getenv("EMBEDDING_MODEL", "nomic-ai/nomic-embed-text-v1.5")
+    rerank_id = os.getenv("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+    model_files = ["*.json", "*.txt", "model.safetensors"]
+    embed_path = snapshot_download(embed_id, allow_patterns=model_files, local_files_only=args.offline, token=False)
+    rerank_path = snapshot_download(rerank_id, allow_patterns=model_files, local_files_only=args.offline, token=False)
+
+    embedder = SentenceTransformer(embed_path, device=device, local_files_only=True)
+    vectors = embedder.encode(
+        ["search_document: Acts and regulations", "search_query: What is legislation?"],
+        normalize_embeddings=True,
+    )
+    if vectors.shape != (2, 768) or not np.isfinite(vectors).all():
+        raise RuntimeError(f"Unexpected Nomic embedding output with shape {vectors.shape}")
+
+    reranker = CrossEncoder(rerank_path, device=device, local_files_only=True)
+    scores = reranker.predict(
+        [
+            ("What is legislation?", "Legislation consists of laws."),
+            ("What is legislation?", "The sky often looks blue."),
+        ]
+    )
+    if not np.isfinite(scores).all() or scores[0] <= scores[1]:
+        raise RuntimeError("MiniLM ranked the smoke-test passages incorrectly")
+
+    print(f"Verified {embed_id} and {rerank_id} on {device}.")
 
 
-def load_embedder(device):
-    try:
-        return SentenceTransformer(EMBED_MODEL, device=device)
-    except Exception:
-        # Older library versions need Nomic's own model code.
-        return SentenceTransformer(EMBED_MODEL, device=device, trust_remote_code=True)
-
-
-device = "cuda" if torch.cuda.is_available() else "cpu"
-print(f"torch {torch.__version__} | device: {device}"
-      + (f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""))
-
-chunks = ["Employees may carry forward up to 10 days of unused annual leave."] * 200
-query = "How many leave days can I carry over?"
-docs = [DOC_PREFIX + c for c in chunks]
-
-embedder = timed("load Nomic embed v1.5", lambda: load_embedder(device))
-timed("embed 200 chunks", lambda: embedder.encode(docs, batch_size=32, normalize_embeddings=True))
-timed("embed 1 query", lambda: embedder.encode([QUERY_PREFIX + query], normalize_embeddings=True))
-
-reranker = timed("load reranker", lambda: CrossEncoder(RERANK_MODEL, device=device))
-# The reranker takes plain text: no Nomic prefixes here.
-timed("rerank 20 candidates", lambda: reranker.predict([(query, c) for c in chunks[:20]]))
-
-fast = timed("load quantized Nomic (FastEmbed)", lambda: TextEmbedding(FAST_CPU_MODEL, cache_dir=FASTEMBED_CACHE))
-timed("embed 200 chunks (quantized)", lambda: list(fast.embed(docs)))
-
-timed("load RapidOCR", RapidOCR)
-
-print("\nAll models cached. Tomorrow, set HF_HUB_OFFLINE=1 so nothing waits on venue Wi-Fi.")
-print("If 'rerank 20 candidates' is over ~1.5 s here, rerank only the top 10 on this laptop.")
-print("If 'embed 200 chunks' is much slower than the quantized line, use the quantized model on this laptop.")
+if __name__ == "__main__":
+    main()

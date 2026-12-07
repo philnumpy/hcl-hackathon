@@ -15,9 +15,13 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 
-# Data: keep the folder, not the files (share data through the team drive or the database)
+# Downloaded datasets, runtime storage, and generated evaluation results
 data/*
 !data/.gitkeep
+storage/*
+!storage/.gitkeep
+results/*
+!results/.gitkeep
 
 # Local caches and indexes
 .cache/

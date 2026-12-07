@@ -1,47 +1,37 @@
-# Team environment for the hackathon. Windows, Python 3.11 (3.12 also works). LLM: Groq only.
-# Install order on the GPU laptop: CUDA build of torch FIRST, then this file.
+# Policy evidence assistant. The existing Windows environment uses Python 3.12 and CPU PyTorch.
 
 # --- API and app ---
 fastapi==0.165.2
 uvicorn==0.55.0
-python-multipart==0.0.34        # file uploads in FastAPI
+python-multipart==0.0.34
 pydantic==2.14.4
-pydantic-settings==2.16.4       # config from .env
+pydantic-settings==2.16.4
 python-dotenv==1.2.4
 httpx==0.29.0
-tenacity==9.2.1                 # retries with backoff
-diskcache==5.6.3                # cache LLM responses during development
-
-# --- UI and dashboard ---
+bcrypt==5.1.0
+PyJWT==2.15.1
 streamlit==1.68.0
-plotly==7.2.0
+
+# --- Dataset and document ingestion ---
+huggingface-hub==1.33.0
 pandas==3.1.2
 numpy==2.4.6
+pyarrow==26.0.1
+pymupdf==2.2
+python-docx==1.2.0
+langchain-text-splitters==1.2.0
 
-# --- LLM access ---
-groq==1.7.0                     # official Groq SDK (reads GROQ_API_KEY from .env)
-instructor==1.18.0              # Pydantic structured outputs with retries
+# --- Generation and orchestration ---
+langchain==1.5.2
+langchain-groq==1.2.1
+langgraph==1.2.25
 
 # --- Embeddings, reranking, retrieval ---
-torch==2.15.0                   # CPU build from PyPI; GPU laptop installs the CUDA build first
+torch==2.15.0
 transformers==5.24.1
-sentence-transformers==6.3.0    # embeddings + CrossEncoder reranker
-fastembed==0.9.1                # fast ONNX embeddings on CPU laptops
+sentence-transformers==6.3.0
 chromadb==1.5.9
 rank-bm25==0.2.2
 
-# --- Documents ---
-pymupdf==2.2                    # PDF text with page numbers
-python-docx==1.2.0
-openpyxl==3.1.5                 # read .xlsx files with pandas
-rapidocr==3.10.0                # OCR for scanned pages (PaddleOCR models on ONNX Runtime, no Paddle needed)
-
-# --- Structured data and tools ---
-sqlalchemy==2.1.10
-sqlglot==30.38.0                # parse and guard SQL (SELECT-only, table allowlist)
-psycopg[binary]==3.3.9          # Postgres, if the problem uses it
-rapidfuzz==3.14.7               # fuzzy matching of names, IDs, order numbers
-
-# --- Quality ---
+# --- Tests ---
 pytest==9.2.0
-ruff==0.17.6
