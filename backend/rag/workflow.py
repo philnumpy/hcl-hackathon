@@ -10,6 +10,7 @@ from langgraph.graph import END, START, StateGraph
 
 from backend.database import Registry
 from backend.rag.comparison import compare_sections, section_texts
+from backend.rag.display import markdown_safe, readable, readable_section
 from backend.rag.generation import Generator
 from backend.rag.question_parts import QuestionPart, compares_provisions, merge_evidence, question_parts
 from backend.rag.versions import classify, compare_focus, resolve, resolve_compare_targets, snapshot_dates
@@ -30,8 +31,6 @@ from backend.schemas import (
 logger = logging.getLogger(__name__)
 
 
-_FOOTNOTE = re.compile(r"\[[A-Z]?\d+\]\(#[^)]*\)")
-_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 # Editorial annotations in legislation.gov.uk text: I14 (commencement), F15 (amendment), C3, M1, E2,
 # their headings, and notes such as "S. 94(2A) inserted (...) by ...".
 _ANNOTATION = re.compile(
@@ -47,9 +46,8 @@ _STOPWORDS = set(
 
 
 def _readable(text: str) -> str:
-    text = _LINK.sub(r"\1", _FOOTNOTE.sub("", text)).replace("[", "").replace("]", "")
-    text = " ".join(text.split()).strip("* ")
-    return text if len(text) <= 400 else text[:399] + "…"
+    text = readable(text)
+    return markdown_safe(text if len(text) <= 400 else text[:399] + "…")
 
 
 def _words(text: str) -> set[str]:
@@ -65,7 +63,7 @@ def _describe_changes(
     question "regarding the Commissioner's international role" shows that change, and editorial
     annotations (commencement and amendment notes) are left out of the quoted lines."""
     earlier_label, later_label = first.version.label or "first", second.version.label or "second"
-    head = f"Between the {earlier_label} and {later_label} snapshots of {first.title}:"
+    head = f"**Between the {earlier_label} and {later_label} versions of {markdown_safe(first.title)}:**"
     asked = _words(question)
 
     def lines(row, sign: str, notes: bool = False) -> list[str]:
@@ -95,7 +93,7 @@ def _describe_changes(
             body = [f"“{heading}” appears in the {later_label} snapshot but not in the {earlier_label} snapshot."]
             body += [f"- Later: “{text}”" for text in lines(row, "+")[:3]]
         else:
-            body = [f"{heading}:"]
+            body = [f"*{heading}:*"]
             body += [f"- Earlier: “{text}”" for text in lines(row, "-")[:4]]
             body += [f"- Later: “{text}”" for text in lines(row, "+")[:4]]
         parts.append("\n".join(body))
@@ -121,18 +119,54 @@ _INJECTION = re.compile(
 )
 
 
-def _format_excerpts(citations: list[Citation], parts: list[QuestionPart]) -> str:
-    if not parts:
-        return "\n\n".join(f"“{citation.quote}”" for citation in citations)
+def _source(citation: Citation) -> str:
+    location = readable_section(citation.section) or f"passage {citation.passage}"
+    return markdown_safe(f"{readable(citation.title)} · version {citation.version or 'unknown'} · {location}")
 
-    sections = []
+
+def _quotes(citations: list[Citation]) -> str:
+    return "\n".join(
+        f"{number}. “{markdown_safe(readable(citation.quote or ''))}”  \n   *Source: {_source(citation)}*"
+        for number, citation in enumerate(citations, start=1)
+    )
+
+
+def _format_answer(
+    summary: str, citations: list[Citation], parts: list[QuestionPart], conflict: bool = False
+) -> str:
+    """A short written answer, then each verified quote in plain text with its document, version and
+    section, grouped by question part when the question has several."""
+    blocks = []
+    if conflict:
+        blocks.append("**The retrieved sources contain conflicting passages.**")
+    if summary:
+        blocks.append(f"**Answer:** {markdown_safe(summary)}")
+    if not parts:
+        blocks.append(f"**Evidence** (exact quotes from the sources)\n\n{_quotes(citations)}")
+        return "\n\n".join(blocks)
     for index, part in enumerate(parts, start=1):
-        quotes = "\n".join(f"“{citation.quote}”" for citation in citations if citation.question_part == index)
-        sections.append(f"Part {index} · {part.label}\n{quotes or 'No verified excerpt for this part.'}")
-    unassigned = "\n".join(f"“{citation.quote}”" for citation in citations if citation.question_part is None)
+        quoted = [citation for citation in citations if citation.question_part == index]
+        body = _quotes(quoted) if quoted else "*No verified excerpt for this part.*"
+        blocks.append(f"**Part {index} · {markdown_safe(part.label)}**\n\n{body}")
+    unassigned = [citation for citation in citations if citation.question_part is None]
     if unassigned:
-        sections.append(f"Other verified excerpts\n{unassigned}")
-    return "\n\n".join(sections)
+        blocks.append(f"**Other verified excerpts**\n\n{_quotes(unassigned)}")
+    return "\n\n".join(blocks)
+
+
+def _route(request: QueryRequest, routed: str | None) -> QueryIntent:
+    """The model's reading of the question, held to what the question can support: two snapshot
+    dates always mean a comparison, and one version needs a date or a selected version."""
+    rules = classify(request)
+    if not routed:
+        return rules
+    intent = QueryIntent(routed)
+    dates = snapshot_dates(request.question)
+    if rules is QueryIntent.COMPARE and len(dates) >= 2 and not request.version:
+        return QueryIntent.COMPARE
+    if intent is QueryIntent.HISTORICAL and not (dates or request.version or rules is QueryIntent.HISTORICAL):
+        return QueryIntent.QUESTION
+    return intent
 
 
 class QueryState(TypedDict, total=False):
@@ -170,12 +204,14 @@ class Workflow:
     def _resolve(self, state: QueryState) -> QueryState:
         start = perf_counter()
         query_id, user, request = state["query_id"], state["user"], state["request"]
-        intent = classify(request)
         if _INJECTION.search(request.question):
             return {"timings": {"intent": (perf_counter() - start) * 1000}, "response": AnswerResponse(
-                query_id=query_id, status=ResponseStatus.INSUFFICIENT, intent=intent,
+                query_id=query_id, status=ResponseStatus.INSUFFICIENT, intent=classify(request),
                 answer="Please ask a question about the policy documents.",
             )}
+        # The model reads what kind of question this is (comparison, version list, one version, or
+        # a general question); the rule-based classifier is the fallback when Groq is unavailable.
+        intent = _route(request, self.generator.route(request.question, request.version))
 
         parts = question_parts(request.question) if intent is not QueryIntent.LIST_VERSIONS else []
         if intent is QueryIntent.COMPARE and compares_provisions(request.question, parts):
@@ -207,7 +243,8 @@ class Workflow:
             return {"timings": {**timings, **response.latency_ms}, "response": response}
         if intent is QueryIntent.LIST_VERSIONS and candidates:
             listing = "\n".join(
-                f"{document.title} · {document.version.label or 'Unknown version'}" for document in candidates
+                f"- {markdown_safe(document.title)} · {document.version.label or 'Unknown version'}"
+                for document in candidates
             )
             return {"timings": timings, "response": AnswerResponse(
                 query_id=query_id, status=ResponseStatus.ANSWERED, intent=intent, answer=listing,
@@ -258,15 +295,15 @@ class Workflow:
             try:
                 parts = state.get("parts", [])
                 options = {"question_parts": [part.label for part in parts]} if parts else {}
-                status, citations, usage = self.generator.select(state["request"].question, evidence, timings, **options)
+                status, citations, usage, summary = self.generator.select(
+                    state["request"].question, evidence, timings, **options,
+                )
                 response.token_usage = usage
                 if citations:
                     response.status = ResponseStatus(status)
                     response.citations = citations
-                    extracts = _format_excerpts(citations, parts)
-                    response.answer = (
-                        "The retrieved sources contain conflicting passages:\n\n" + extracts
-                        if response.status is ResponseStatus.CONFLICT else extracts
+                    response.answer = _format_answer(
+                        summary, citations, parts, conflict=response.status is ResponseStatus.CONFLICT,
                     )
             except (ValueError, RuntimeError):
                 response.status = ResponseStatus.ERROR

@@ -173,7 +173,7 @@ def resolve_compare_targets(
         # Other dates in the wording ("bodies added on 6th April 2011"): keep the snapshot labels.
         labels = {document.version.label for document in scope}
         dates = [value for value in dates if value in labels]
-    if len(dates) != 2:
+    if len(dates) not in (1, 2):
         return [], "Select two authorized documents or snapshots in Policy Comparison."
     families: dict[str, dict[str, list[DocumentMetadata]]] = defaultdict(lambda: defaultdict(list))
     for document in scope:
@@ -185,25 +185,33 @@ def resolve_compare_targets(
         }
         if named:
             families = named
+
+    def pair(versions: dict[str, list[DocumentMetadata]]) -> list[str]:
+        # One date ("how is it different now from 1 April 2009?"): compare with the latest snapshot.
+        if len(dates) == 2:
+            return sorted(dates)
+        latest = max((label for label in versions if label), default="")
+        return [dates[0], latest] if latest > dates[0] else []
+
     complete = {
-        policy_id: versions for policy_id, versions in families.items()
-        if all(len(versions.get(label, [])) == 1 for label in dates)
+        policy_id: (versions, pair(versions)) for policy_id, versions in families.items()
+        if pair(versions) and all(len(versions.get(label, [])) == 1 for label in pair(versions))
     }
     if len(complete) > 1 and contains_focus is not None:
         focused = {
-            policy_id: versions for policy_id, versions in complete.items()
-            if any(contains_focus(versions[label][0]) for label in dates)
+            policy_id: entry for policy_id, entry in complete.items()
+            if any(contains_focus(entry[0][label][0]) for label in entry[1])
         }
         if focused:
             complete = focused
     if len(complete) == 1:
-        versions = next(iter(complete.values()))
-        earlier, later = sorted(dates)
+        versions, (earlier, later) = next(iter(complete.values()))
+        latest = " (the latest available)" if len(dates) == 1 else ""
         return [versions[earlier][0].document_id, versions[later][0].document_id], (
-            f"Compared the {earlier} and {later} snapshots of {versions[earlier][0].title}."
+            f"Compared the {earlier} and {later}{latest} snapshots of {versions[earlier][0].title}."
         )
     if len(complete) > 1:
-        titles = sorted({versions[dates[0]][0].title for versions in complete.values()})
+        titles = sorted({entry[0][entry[1][0]][0].title for entry in complete.values()})
         shown = "; ".join(titles[:5]) + ("; …" if len(titles) > 5 else "")
         return [], f"Several authorized documents have both snapshots ({shown}). Name the part or schedule to compare."
     if len(families) == 1:

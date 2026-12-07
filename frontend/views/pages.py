@@ -2,6 +2,7 @@
 
 import streamlit as st
 
+from backend.rag.display import readable, readable_section
 from frontend.api_client import APIClient, APIError
 
 
@@ -38,7 +39,7 @@ def show_answer(response: dict) -> None:
         "clarification_required": st.info,
         "error": st.error,
     }
-    guidance.get(response["status"], st.text)(response["answer"])
+    guidance.get(response["status"], st.markdown)(response["answer"])
     if response["version_decision"]:
         st.caption(response["version_decision"])
     if response["versions"]:
@@ -60,12 +61,12 @@ def show_answer(response: dict) -> None:
                 citation = chunk["citation"]
                 name = f"{citation['title']} · {citation['version'] or 'Unknown version'}"
                 st.write(name)
-                location = citation["section"] or (
+                location = readable_section(citation["section"]) or (
                     f"Page {citation['page']}" if citation["page"] else f"Passage {citation['passage']}"
                 )
                 source_status = " · Cited" if citation["chunk_id"] in quoted else ""
                 st.caption(f"{location}{source_status} · {citation['chunk_id']}")
-                st.text(chunk["text"])
+                st.text("\n".join(filter(None, (readable(line) for line in chunk["text"].splitlines()))))
                 if citation["source_url"]:
                     st.link_button("Original source", citation["source_url"])
     total = response.get("latency_ms", {}).get("total")
