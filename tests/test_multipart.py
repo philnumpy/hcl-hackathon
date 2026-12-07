@@ -158,4 +158,4 @@ def test_same_snapshot_provision_comparison_reports_an_unverified_part(document,
     assert response.intent is QueryIntent.QUESTION
     assert response.status is ResponseStatus.ANSWERED
     assert [citation.chunk_id for citation in response.citations] == ["first"]
-    assert "Part 2 · section 8\nNo verified excerpt for this part." in response.answer
+    assert "**Part 2 · section 8**\n\n*No verified excerpt for this part.*" in response.answer

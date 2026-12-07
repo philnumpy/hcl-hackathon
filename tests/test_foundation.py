@@ -425,7 +425,7 @@ def test_comparison_focus_and_change_description(snapshot):
     assert compare_focus("What changed in section 99 between ...", texts) == []
     rows, _, _ = compare_sections(first, second, [], None, ["General processing"])
     answer = _describe_changes(rows, first.metadata, second.metadata, "What changed in paragraph 7?")
-    assert "Between the 2018-05-25 and 2022-01-01 snapshots" in answer
+    assert "Between the 2018-05-25 and 2022-01-01 versions" in answer
     assert "Earlier: “7(1) Notice must be given within 92 days.”" in answer
     assert "Later: “7(1) Notice must be given on or before 6 July.”" in answer
     assert "Royal Assent" not in answer  # editorial annotation left out
@@ -499,3 +499,65 @@ def test_vector_search_is_the_default_retrieval_mode():
     with pytest.raises(ValidationError):
         QueryRequest(question="q", retrieval_mode="bm25")
     assert inspect.signature(Workflow.ask).parameters["mode"].default == "vector"
+
+
+def test_answers_are_readable_and_the_written_answer_is_grounded():
+    from backend.rag.display import readable, readable_section
+    from backend.rag.generation import grounded_answer
+    from backend.schemas import Citation
+
+    raw = (
+        '(3)“Charity”—\n\n(a)in relation to England and Wales, has the meaning given by '
+        '[[F1](#commentary-c21907921 "View the commentary text for this item")section 1(1) of the Charities Act 2011];'
+    )
+    assert readable(raw) == (
+        "(3) “Charity”— (a) in relation to England and Wales, has the meaning given by "
+        "section 1(1) of the Charities Act 2011;"
+    )
+    assert readable("74(1)The trustees must pay—U.K.") == "74(1) The trustees must pay—"
+    assert readable("the U.K. economy") == "the U.K. economy"
+    assert readable("(b). . . . . . . .") == "(b) … (text omitted)"
+    assert readable_section("**Part 14** E+W+SGeneral exceptions / 194Charities: supplementaryE+W+S") == (
+        "Part 14 General exceptions › 194 Charities: supplementary"
+    )
+
+    citation = Citation(
+        chunk_id="c", document_id="d", policy_id="p", title="Equality Act 2010 - Part 14", version="2012-10-01",
+        passage=1, quote="has the meaning given by section 1(1) of the Charities Act 2011",
+    )
+    question = "In which version was the definition of 'Charity' updated?"
+    ok = "In the 2012-10-01 version, 'Charity' refers to section 1(1) of the Charities Act 2011."
+    assert grounded_answer(ok, question, [citation]) == ok
+    assert grounded_answer("It refers to the Charities Act 2006.", question, [citation]) == ""  # invented year
+    assert grounded_answer("It does not refer to the Charities Act 2011.", question, [citation]) == ""  # negation
+
+
+def test_model_routing_with_rule_fallback(monkeypatch):
+    from unittest.mock import Mock
+
+    from backend.rag.generation import Generator
+
+    generator = Generator(Settings(_env_file=None, groq_api_key="k", groq_model="m"))
+    question = "How does section 4 read now compared with back in 2018?"
+    monkeypatch.setattr(generator, "_invoke", Mock(return_value={"parsed": {"intent": "compare"}, "raw": None}))
+    assert generator.route(question) == "compare"
+    monkeypatch.setattr(generator, "_invoke", Mock(side_effect=RuntimeError("rate limited")))
+    assert generator.route(question) is None  # the workflow then uses classify()
+    assert Generator(Settings(_env_file=None)).route(question) is None  # no key: no call
+
+
+def test_routing_safeguards_and_one_date_comparison(snapshot):
+    from backend.rag.versions import resolve_compare_targets
+    from backend.rag.workflow import _route
+
+    early, late = snapshot("2018-05-25").metadata, snapshot("2022-01-01").metadata
+    two_dates = QueryRequest(question="What did section 4 say back in 2018-05-25 and then in 2022-01-01?")
+    assert _route(two_dates, "historical") is QueryIntent.COMPARE  # two snapshot dates: always a comparison
+    undated = QueryRequest(question="According to the Data Protection Act 2018 Part 2, what is processing?")
+    assert _route(undated, "historical") is QueryIntent.QUESTION  # one version needs a date
+    assert _route(undated, None) is classify(undated)  # model unavailable: rules
+    assert _route(QueryRequest(question="Which snapshots do we hold?"), "list_versions") is QueryIntent.LIST_VERSIONS
+
+    since = QueryRequest(question="How is the Data Protection Act 2018 Part 2 different now from 25 May 2018?")
+    targets, note = resolve_compare_targets(since, [early, late])
+    assert targets == [early.document_id, late.document_id] and "latest available" in note
