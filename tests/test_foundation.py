@@ -174,3 +174,123 @@ def test_retrieval_only_ranks_authorized_documents(tmp_path, snapshot):
     retriever = HybridRetriever(registry, Vectors(), Models(), Settings(_env_file=None))
     evidence = retriever.search(employee, "general processing", [restricted.document_id, permitted.document_id], {})
     assert [chunk.citation.document_id for chunk in evidence] == [permitted.document_id]
+
+
+def test_generator_rotates_groq_keys_on_rate_limit(monkeypatch):
+    import httpx
+    from groq import RateLimitError
+
+    from backend.rag import generation
+    from backend.rag.generation import Generator
+
+    request = httpx.Request("POST", "https://api.groq.com")
+    limited = RateLimitError(
+        "rate limited", response=httpx.Response(429, headers={"retry-after": "1"}, request=request), body=None
+    )
+    calls: list[str] = []
+
+    class Fake:
+        def __init__(self, name, failures):
+            self.name, self.failures = name, failures
+
+        def invoke(self, messages):
+            calls.append(self.name)
+            if self.failures:
+                self.failures -= 1
+                raise limited
+            return {"key": self.name}
+
+    settings = Settings(_env_file=None, groq_api_key="a", groq_api_keys="b, c,a", groq_model="m")
+    generator = Generator(settings)
+    assert generator._api_keys() == ["a", "b", "c"]
+
+    generator.__dict__["models"] = [Fake("a", 1), Fake("b", 0), Fake("c", 0)]
+    assert generator._invoke([]) == {"key": "b"}  # a is limited, so the next key answers
+    assert generator._invoke([]) == {"key": "b"}  # calls rotate: this one starts at b
+    assert calls == ["a", "b", "b"]
+
+    pauses: list[float] = []
+    monkeypatch.setattr(generation, "sleep", pauses.append)
+    calls.clear()
+    generator.__dict__["models"] = [Fake("a", 1), Fake("b", 1)]
+    generator._turn = iter(range(100))
+    assert generator._invoke([]) == {"key": "a"}  # both limited once: wait retry-after, then retry
+    assert pauses == [1.0] and calls == ["a", "b", "a"]
+
+
+def test_generator_retries_empty_structured_output():
+    import httpx
+    from groq import BadRequestError
+
+    from backend.rag.generation import JSON_RETRIES, Generator
+
+    request = httpx.Request("POST", "https://api.groq.com")
+
+    def bad_request(code):
+        body = {"error": {"message": "Failed", "code": code, "failed_generation": ""}}
+        return BadRequestError(f"Error code: 400 - {body}", response=httpx.Response(400, request=request), body=body)
+
+    class Fake:
+        def __init__(self, errors):
+            self.errors, self.calls = list(errors), 0
+
+        def invoke(self, messages):
+            self.calls += 1
+            if self.errors:
+                raise self.errors.pop(0)
+            return {"ok": True}
+
+    generator = Generator(Settings(_env_file=None, groq_api_key="a", groq_model="m"))
+
+    # Groq's random empty JSON is retried and then succeeds
+    generator.__dict__["models"] = [Fake([bad_request("json_validate_failed")] * 2)]
+    assert generator._invoke([]) == {"ok": True}
+
+    # It gives up after JSON_RETRIES retries
+    always = Fake([bad_request("json_validate_failed")] * 10)
+    generator.__dict__["models"] = [always]
+    with pytest.raises(BadRequestError):
+        generator._invoke([])
+    assert always.calls == JSON_RETRIES + 1
+
+    # Any other 400 is not retried
+    other = Fake([bad_request("invalid_api_key")])
+    generator.__dict__["models"] = [other]
+    with pytest.raises(BadRequestError):
+        generator._invoke([])
+    assert other.calls == 1
+
+
+def test_quote_matching_ignores_spacing_and_markdown_but_stays_verbatim():
+    from backend.rag.generation import _locate
+
+    source = "#### 21New arrangements with respect to governance\n\n(b)the  trustees, and “partners”"
+    # The model adds spaces, drops Markdown marks and uses straight quotes: still found, and the
+    # returned quote is the source's own text, so citations remain exact substrings.
+    found = _locate('21 New arrangements with respect to governance', source)
+    assert found == "21New arrangements with respect to governance" and found in source
+    found = _locate('(b) the trustees, and "partners"', source)
+    assert found == "(b)the  trustees, and “partners”" and found in source
+    # Editorial footnote links inside the sentence are skipped
+    linked = '(a)has the meaning given by [[F1](#commentary-c21907921 "View the commentary text")section 1(1)];'
+    found = _locate("(a) has the meaning given by section 1(1);", linked)
+    assert found == linked and found in linked
+    # Invented or altered wording is still rejected
+    assert _locate("(b) the directors", source) is None
+    assert _locate("short", source) is None
+
+
+def test_retry_after_reads_daily_limit_message():
+    import httpx
+    from groq import RateLimitError
+
+    from backend.rag.generation import _retry_after
+
+    request = httpx.Request("POST", "https://api.groq.com")
+    message = "Rate limit reached on tokens per day (TPD). Please try again in 4m25.68s."
+    error = RateLimitError(message, response=httpx.Response(429, request=request), body=None)
+    assert _retry_after(error) == pytest.approx(265.68)
+    with_header = RateLimitError(
+        message, response=httpx.Response(429, headers={"retry-after": "7"}, request=request), body=None
+    )
+    assert _retry_after(with_header) == 7.0

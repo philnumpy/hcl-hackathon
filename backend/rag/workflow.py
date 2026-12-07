@@ -1,5 +1,6 @@
 """LangGraph routing for authorized retrieval, comparison and grounded answers."""
 
+import logging
 import re
 from time import perf_counter
 from typing import TypedDict
@@ -23,6 +24,8 @@ from backend.schemas import (
     RetrievedChunk,
     User,
 )
+
+logger = logging.getLogger(__name__)
 
 _INJECTION = re.compile(
     r"\b(?:ignore|override)\b.{0,50}\b(?:previous|system)\b.{0,20}\binstructions\b"
@@ -196,12 +199,14 @@ class Workflow:
             response = result["response"]
             response.latency_ms.update(result["timings"])
             error_code = "generation_unavailable" if response.status is ResponseStatus.ERROR else None
-        except Exception:
+        except Exception as exc:
+            # Users get a generic message; the real cause goes to the server log.
+            logger.exception("Request %s failed in %s mode", query_id, mode)
             response = AnswerResponse(
                 query_id=query_id, status=ResponseStatus.ERROR, intent=classify(request),
                 answer="The evidence request could not be completed.",
             )
-            error_code = "request_failed"
+            error_code = f"request_failed:{type(exc).__name__}"
         return self._finish(user, response, start, error_code)
 
     def compare(self, user: User, request: CompareRequest) -> AnswerResponse:

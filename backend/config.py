@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -20,6 +21,13 @@ class Settings(BaseSettings):
     device: str = "cpu"
     model_offline: bool = False
     groq_api_key: SecretStr | None = None
+    # Optional extra keys, comma-separated. Each Groq account has its own per-minute token
+    # limit, so keys from different accounts add capacity; on a 429 the next key is tried.
+    groq_api_keys: SecretStr | None = None
+    groq_rate_limit_wait_seconds: float = Field(default=90, ge=0)
+    # gpt-oss reasoning budget: "low" uses far fewer tokens (Groq limits tokens per minute and per
+    # day) and answers faster. Empty uses the model's default.
+    groq_reasoning_effort: Literal["", "low", "medium", "high"] = "low"
     groq_model: str = ""
     jwt_secret: SecretStr | None = None
     session_minutes: int = Field(default=60, ge=5, le=1440)
