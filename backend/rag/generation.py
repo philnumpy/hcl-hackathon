@@ -9,7 +9,7 @@ from threading import Lock
 from time import perf_counter, sleep
 from typing import Literal
 
-from groq import BadRequestError, RateLimitError
+from groq import APIConnectionError, BadRequestError, RateLimitError
 from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field
 
@@ -35,12 +35,18 @@ _IGNORED = set("*#`[]") | {" ", "\t", "\n", "\r", " "}
 _EQUIVALENT = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'", "–": "-", "—": "-"})
 # Editorial footnote links inside legislation text, e.g. [F1](#commentary-c219 "View the commentary
 # text for this item"). Models quote the sentence without them.
-_FOOTNOTE_LINK = re.compile(r"\[[A-Z]?\d+\]\(#[^)]*\)")
+_FOOTNOTE_LINK = re.compile(r'\[[A-Z]?\d+\]\(#[^)\s]*(?:\s+"[^"]*")?\)')
+# The target of an ordinary Markdown link, e.g. the (/id/ukpga/... "Go to ...") in
+# [Sch. 15 para. 11(2C)](/id/ukpga/2003/14/schedule/15 "Go to Sch. 15"). Models quote the link text only.
+_LINK_TARGET = re.compile(r'(?<=\])\((?:/|https?://|#)[^)\s]*(?:\s+"[^"]*")?\)')  # title may hold "(2C)"
 
 
 def _normalized(text: str) -> tuple[str, list[int]]:
     """Text without ignored characters, lower-cased, with each kept character's original index."""
-    skipped = {index for match in _FOOTNOTE_LINK.finditer(text) for index in range(*match.span())}
+    skipped = {
+        index for pattern in (_FOOTNOTE_LINK, _LINK_TARGET)
+        for match in pattern.finditer(text) for index in range(*match.span())
+    }
     chars: list[str] = []
     positions: list[int] = []
     for index, char in enumerate(text):
@@ -87,25 +93,33 @@ def _citations(selection: EvidenceSelection, evidence: list[RetrievedChunk]) -> 
         if selection.excerpts:
             raise ValueError("Abstention must have no excerpts")
         return result
+    problems: list[str] = []
     for excerpt in selection.excerpts:
         chunk = authorized.get(excerpt.chunk_id)
         if chunk is None:
-            raise ValueError(f"Chunk ID {excerpt.chunk_id!r} is not one of the provided passages")
+            problems.append(f"Chunk ID {excerpt.chunk_id!r} is not one of the provided passages")
+            continue
         quote = _locate(excerpt.quote, chunk.text)
         if quote is None:
-            raise ValueError(f"The quote {excerpt.quote[:80]!r} does not appear in chunk {excerpt.chunk_id!r}")
+            problems.append(f"The quote {excerpt.quote[:80]!r} does not appear in chunk {excerpt.chunk_id!r}")
+            continue
         key = (excerpt.chunk_id, quote)
         if key not in seen:
             result.append(chunk.citation.model_copy(update={"quote": quote}))
             seen.add(key)
     if not result:
-        raise ValueError("The answer has no validated citations")
+        # Nothing verified: reject with the first reason, so the model can correct it.
+        raise ValueError(problems[0] if problems else "The answer has no validated citations")
+    if problems:
+        # Keep the verified excerpts; only they are shown. Unverified ones are dropped.
+        logger.warning("Dropped %d unverified excerpt(s): %s", len(problems), problems[0])
     if selection.status == "conflict" and len({citation.document_id for citation in result}) < 2:
         raise ValueError("A conflict requires evidence from both documents")
     return result
 
 
 JSON_RETRIES = 3
+NETWORK_RETRIES = 3
 
 
 _TRY_AGAIN = re.compile(r"try again in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?")
@@ -173,6 +187,7 @@ class Generator:
             first = next(self._turn) % len(models)
         deadline = perf_counter() + self.settings.groq_rate_limit_wait_seconds
         json_failures = 0
+        network_failures = 0
         while True:
             waits: list[float] = []
             for offset in range(len(models)):
@@ -180,12 +195,19 @@ class Generator:
                     return models[(first + offset) % len(models)].invoke(messages)
                 except RateLimitError as exc:
                     waits.append(_retry_after(exc))
+                except APIConnectionError:
+                    # DNS failures and timeouts on the local network (APITimeoutError is a
+                    # subclass): wait briefly and try the next key, up to NETWORK_RETRIES times.
+                    network_failures += 1
+                    if network_failures > NETWORK_RETRIES:
+                        raise
+                    sleep(min(2.0 * network_failures, 8.0))
                 except BadRequestError as exc:
                     if "json_validate_failed" not in str(exc) or json_failures >= JSON_RETRIES:
                         raise
                     json_failures += 1
             if not waits:
-                continue  # only empty-JSON failures this round; JSON_RETRIES bounds the loop
+                continue  # only empty-JSON or network failures; JSON_RETRIES and NETWORK_RETRIES bound the loop
             pause = min(waits)
             if perf_counter() + pause > deadline:
                 # Fail now rather than sleep towards a deadline the wait cannot meet (e.g. the

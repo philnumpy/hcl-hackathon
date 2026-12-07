@@ -164,7 +164,7 @@ def permissions(
 
 @router.post("/chat")
 def chat(request: QueryRequest, context: ServiceDependency, user: UserDependency) -> AnswerResponse:
-    return context.workflow.ask(user, request)
+    return context.workflow.ask(user, request, mode=request.retrieval_mode)
 
 
 @router.post("/compare")

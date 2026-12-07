@@ -2,6 +2,7 @@
 
 from datetime import date, datetime
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID
 
 import numpy as np
@@ -157,6 +158,9 @@ class QueryRequest(BaseModel):
     question: str = Field(min_length=1, max_length=1500)
     policy_id: str | None = Field(default=None, max_length=160)
     version: str | None = Field(default=None, max_length=80)
+    # Plain vector search is the evaluated default (benchmark run 3); hybrid adds BM25 keywords
+    # with reciprocal rank fusion, reranked also applies the cross-encoder.
+    retrieval_mode: Literal["vector", "hybrid", "reranked"] = "vector"
 
 
 class ClauseComparison(BaseModel):
@@ -180,6 +184,7 @@ class AnswerResponse(BaseModel):
     version_decision: str | None = None
     latency_ms: dict[str, float] = Field(default_factory=dict)
     token_usage: dict[str, int] = Field(default_factory=dict)
+    retrieval_mode: str | None = None
 
 
 class FeedbackRequest(BaseModel):

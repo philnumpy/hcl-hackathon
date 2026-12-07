@@ -47,7 +47,7 @@ class HybridRetriever:
         question: str,
         document_ids: list[str],
         timings: dict[str, float],
-        mode: str = "reranked",
+        mode: str = "vector",
     ) -> list[RetrievedChunk]:
         settings = self.settings
         allowed_ids = {document.document_id for document in self.registry.documents(user)}
